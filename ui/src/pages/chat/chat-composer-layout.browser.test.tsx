@@ -22,6 +22,7 @@ const settled = () =>
   new Promise<void>((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
   });
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
 
 describe("composer layout", () => {
   let container: ReturnType<typeof createComposerContainer>;
@@ -457,7 +458,8 @@ describe("composer layout", () => {
           }),
         );
         window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 7, clientX: 330 }));
-        expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1021px");
+        await nextFrame();
+        expect(f.input().getBoundingClientRect().width).toBe(1021);
         if (reason === "blur") {
           window.dispatchEvent(new Event("blur"));
         } else {
@@ -468,8 +470,49 @@ describe("composer layout", () => {
         expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe(saved);
         expect(f.onWidthChange).not.toHaveBeenCalled();
         expect(f.input().getBoundingClientRect().width).toBe(1081);
+        expect(root.querySelector<HTMLElement>(".chat-thread-inner")!.style.maxWidth).toBe("");
       },
     );
+
+    it("previews a drag on the width consumers without restyling the chat root", async () => {
+      await page.viewport(1440, 900);
+      const f = fixture();
+      await settled();
+      const root = container.closest<HTMLElement>(".chat")!;
+      const thread = root.querySelector<HTMLElement>(".chat-thread")!;
+      const column = root.querySelector<HTMLElement>(".chat-thread-inner")!;
+      const shell = f.input().closest<HTMLElement>(".agent-chat__composer-shell")!;
+      const move = (clientX: number) =>
+        window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 7, clientX }));
+      f.edge().dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 7,
+          isPrimary: true,
+          button: 0,
+          clientX: 300,
+          bubbles: true,
+        }),
+      );
+      // Moves within one frame produce one width write: the latest.
+      move(310);
+      move(330);
+      expect(shell.getBoundingClientRect().width).toBe(1081);
+      await nextFrame();
+      expect(shell.getBoundingClientRect().width).toBe(1021);
+      expect(column.getBoundingClientRect().width).toBe(1021);
+      // The transcript subtree keeps its inherited value; only the column's own box moves.
+      expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1081px");
+      expect(getComputedStyle(thread).getPropertyValue("--chat-thread-max-width")).toBe("1081px");
+      // Release flushes the last move without waiting for a frame and saves it.
+      move(350);
+      window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
+      expect(f.onWidthChange).toHaveBeenCalledExactlyOnceWith("981px");
+      expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("981px");
+      expect(shell.style.getPropertyValue("--chat-thread-max-width")).toBe("");
+      expect(column.style.maxWidth).toBe("");
+      expect(column.getBoundingClientRect().width).toBe(981);
+      expect(shell.getBoundingClientRect().width).toBe(981);
+    });
 
     it("retires the edge when a replacement banner hides the input", async () => {
       await page.viewport(1440, 900);
@@ -554,10 +597,13 @@ describe("composer layout", () => {
         }),
       );
       window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 7, clientX: 330 }));
+      await nextFrame();
       const root = container.closest<HTMLElement>(".chat")!;
-      expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1001px");
+      const column = root.querySelector<HTMLElement>(".chat-thread-inner")!;
+      expect(column.style.maxWidth).toBe("1001px");
       disposeComposer(container);
       window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
+      expect(column.style.maxWidth).toBe("");
       expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1061px");
       expect(f.onWidthChange).toHaveBeenCalledTimes(1);
     });
@@ -639,14 +685,16 @@ describe("composer layout", () => {
         }),
       );
       window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 7, clientX: 330 }));
+      await nextFrame();
       const root = container.closest<HTMLElement>(".chat")!;
-      expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1021px");
+      expect(shell.getBoundingClientRect().width).toBe(1021);
       f.props.onComposerWidthChange = undefined;
       f.draw();
       await settled();
       window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
       expect(f.edge()).toBeNull();
       expect(shell.style.maxWidth).toBe("");
+      expect(shell.style.getPropertyValue("--chat-thread-max-width")).toBe("");
       expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1081px");
       expect(f.onWidthChange).not.toHaveBeenCalled();
 
