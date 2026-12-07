@@ -408,8 +408,6 @@ export class ShellOwner
 
   readonly closeNavDrawer = this.shellChrome.closeNavDrawer;
 
-  readonly resizeNavigation = this.shellChrome.resizeNavigation;
-
   readonly handleNativeNewSession = this.shellChrome.handleNativeNewSession;
   get pendingDebugOverlayMode() {
     return this.shellChrome.pendingDebugOverlayMode;

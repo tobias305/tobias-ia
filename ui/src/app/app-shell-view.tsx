@@ -98,6 +98,7 @@ export function ApplicationShell(props: {
     };
   });
   const [navResizing, setNavResizing] = createSignal(false);
+  const [navPreviewWidth, setNavPreviewWidth] = createSignal<number>();
   // Plugin pages decide their sidebar from plugin navigation, which arrives after the route.
   const [pluginRevision, setPluginRevision] = createSignal(0);
   onSettled(() =>
@@ -109,6 +110,7 @@ export function ApplicationShell(props: {
     pluginRevision();
     return readShellView(props.host);
   });
+  const expandedNavWidth = () => navPreviewWidth() ?? view().expandedNavWidth;
   // A page with a sidebar opens it at once after a page without one. Its next collapse
   // change clears this, so the explicit toggle keeps its motion.
   const navPageShown = createMemo<{ hidden: boolean; collapsed: boolean; instant: boolean }>(
@@ -131,6 +133,7 @@ export function ApplicationShell(props: {
   );
   const shellConnectionStatus = createMemo(() => view().shellConnectionStatus);
   function SidebarDivider() {
+    let pendingWidth: number | undefined;
     const [resize, setResize] = createSignal(0);
     onSettled(() => observeWindowResize(window, () => setResize((revision) => revision + 1)));
     const width = createMemo(() => {
@@ -141,16 +144,35 @@ export function ApplicationShell(props: {
       <resizable-divider
         class="sidebar-resizer"
         prop:label={t("nav.resize")}
-        prop:measureSize={() => view().shellWidth}
+        prop:measureSize={width}
         prop:splitRatio={view().expandedNavWidth / width()}
         prop:minRatio={(NAV_WIDTH_MIN + view().railWidth) / width()}
         prop:maxRatio={(NAV_WIDTH_MAX + view().railWidth) / width()}
-        aria-valuetext={`${view().expandedNavWidth} pixels`}
+        aria-valuetext={`${expandedNavWidth()} pixels`}
         onResize-start={() => setNavResizing(true)}
-        onResize-end={() => setNavResizing(false)}
-        onResize={(event: CustomEvent<{ splitRatio: number }>) =>
-          props.host.resizeNavigation(event.detail.splitRatio)
-        }
+        onResize={(event: CustomEvent<{ splitRatio: number }>) => {
+          // The divider clamps the ratio and coalesces pointer moves to animation frames.
+          pendingWidth = Math.round(event.detail.splitRatio * width());
+          setNavPreviewWidth(pendingWidth);
+        }}
+        onResize-end={() => {
+          if (pendingWidth !== undefined) {
+            const { context, railWidth } = view();
+            const navWidth = pendingWidth - railWidth;
+            pendingWidth = undefined;
+            if (navWidth !== context.navigation.snapshot.navWidth) {
+              context.navigation.update({ navWidth });
+            }
+            setNavPreviewWidth(undefined);
+          }
+          onSettled(() => {
+            if (navResizing()) {
+              // A pointerup can flush the last move. Apply it before restoring motion.
+              props.host.shellElement?.getBoundingClientRect();
+              setNavResizing(false);
+            }
+          });
+        }}
       />
     );
   }
@@ -239,7 +261,7 @@ export function ApplicationShell(props: {
           },
         ]}
         style={{
-          "--shell-nav-expanded-width": `${view().expandedNavWidth}px`,
+          "--shell-nav-expanded-width": `${expandedNavWidth()}px`,
           "--shell-nav-rail-width": `${view().railWidth}px`,
         }}
       >
