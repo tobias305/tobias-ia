@@ -58,9 +58,13 @@ describe("sidebar preferences across tabs", () => {
       pointer(divider!, "pointerdown", startWidth);
       pointer(window, "pointermove", startWidth + 12);
       await settleShell(shell);
-      expect(frame!.style.getPropertyValue("--shell-nav-expanded-width")).toBe(
-        `${startWidth + 12}px`,
-      );
+      // The sidebar and the content follow the pointer without restyling the whole shell.
+      const nav = frame!.querySelector<HTMLElement>(":scope > .shell-nav");
+      const content = frame!.querySelector<HTMLElement>(":scope > .content");
+      expect(nav!.style.width).toBe(`${startWidth + 12}px`);
+      expect(content!.style.borderInlineStartWidth).toBe(`${startWidth + 12}px`);
+      expect(frame!.style.gridTemplateColumns).toBe(`${startWidth + 12}px minmax(0, 1fr)`);
+      expect(frame!.style.getPropertyValue("--shell-nav-expanded-width")).toBe(`${startWidth}px`);
       expect(divider!.getAttribute("aria-valuetext")).toBe(`${startWidth + 12} pixels`);
       expect(settingsWrites()).toHaveLength(0);
 
@@ -77,6 +81,9 @@ describe("sidebar preferences across tabs", () => {
       });
       expect(runtime.context.navigation.snapshot.pinnedAgentIds).toEqual(["research"]);
       expect(frame!.style.getPropertyValue("--shell-nav-expanded-width")).toBe(`${finalWidth}px`);
+      expect(nav!.style.width).toBe("");
+      expect(content!.style.borderInlineStartWidth).toBe("");
+      expect(frame!.style.gridTemplateColumns).toBe("");
 
       divider!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", cancelable: true }));
       await settleShell(shell);

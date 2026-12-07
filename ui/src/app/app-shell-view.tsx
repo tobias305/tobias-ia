@@ -44,6 +44,10 @@ import { RouterOutlet } from "./router-outlet.tsx";
 import { NAV_WIDTH_MAX, NAV_WIDTH_MIN, patchSettings } from "./settings.ts";
 import { CollapsedHomeToggle } from "./shell-assistant-toggles.tsx";
 import { ShellLayoutProvider } from "./shell-layout-traits-solid.tsx";
+import {
+  createShellNavWidthPreview,
+  type ShellNavWidthPreview,
+} from "./shell-nav-width-preview.ts";
 
 export type { ShellViewHost } from "./app-shell-view-state.ts";
 
@@ -134,6 +138,7 @@ export function ApplicationShell(props: {
   const shellConnectionStatus = createMemo(() => view().shellConnectionStatus);
   function SidebarDivider() {
     let pendingWidth: number | undefined;
+    let preview: ShellNavWidthPreview | undefined;
     const [resize, setResize] = createSignal(0);
     onSettled(() => observeWindowResize(window, () => setResize((revision) => revision + 1)));
     const width = createMemo(() => {
@@ -154,6 +159,11 @@ export function ApplicationShell(props: {
           // The divider clamps the ratio and coalesces pointer moves to animation frames.
           pendingWidth = Math.round(event.detail.splitRatio * width());
           setNavPreviewWidth(pendingWidth);
+          const shell = props.host.shellElement;
+          if (shell) {
+            preview ??= createShellNavWidthPreview(shell);
+            preview.apply(pendingWidth);
+          }
         }}
         onResize-end={() => {
           if (pendingWidth !== undefined) {
@@ -166,6 +176,9 @@ export function ApplicationShell(props: {
             setNavPreviewWidth(undefined);
           }
           onSettled(() => {
+            // The committed width now reaches `.shell`; drop the per-element preview.
+            preview?.clear();
+            preview = undefined;
             if (navResizing()) {
               // A pointerup can flush the last move. Apply it before restoring motion.
               props.host.shellElement?.getBoundingClientRect();
@@ -261,7 +274,8 @@ export function ApplicationShell(props: {
           },
         ]}
         style={{
-          "--shell-nav-expanded-width": `${expandedNavWidth()}px`,
+          // A drag previews the width on its consumers (shell-nav-width-preview.ts).
+          "--shell-nav-expanded-width": `${view().expandedNavWidth}px`,
           "--shell-nav-rail-width": `${view().railWidth}px`,
         }}
       >
