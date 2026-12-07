@@ -232,3 +232,55 @@ it("exposes keyboard-operable separator semantics for right and bottom docks", a
   controller.dispose();
   unmount();
 });
+
+it("previews a drag on reservation readers and writes <html> once on release", async () => {
+  const root = document.documentElement.style;
+  root.setProperty("--oc-browser-reserve-right", "100px");
+  document.body.insertAdjacentHTML(
+    "beforeend",
+    `<div class="shell"><main class="content"></main><openclaw-toast-host></openclaw-toast-host></div>
+     <openclaw-browser-panel></openclaw-browser-panel><section class="assistant-panel"></section>`,
+  );
+  const content = document.querySelector<HTMLElement>(".content")!;
+  const toasts = document.querySelector<HTMLElement>("openclaw-toast-host")!;
+  const browser = document.querySelector<HTMLElement>("openclaw-browser-panel")!;
+  const assistant = document.querySelector<HTMLElement>(".assistant-panel")!;
+  const host = { notify: vi.fn() };
+  const controller = createDock("terminal", host);
+  controller.connect();
+  controller.setOpen(true, false);
+  const { container, unmount } = mountResizer(host, controller);
+  const separator = await separatorIn(container);
+  const setRoot = vi.spyOn(root, "setProperty");
+  for (const width of [480, 400]) {
+    separator.dispatchEvent(
+      new CustomEvent("resize", {
+        bubbles: true,
+        detail: { splitRatio: 1 - width / window.innerWidth },
+      }),
+    );
+  }
+  // A drag frame must not restyle the whole page through <html>.
+  expect(setRoot).not.toHaveBeenCalled();
+  expect(reserve("terminal")).toBe("520px");
+  // `.shell` resolves the sum, so `.shell` descendants receive the total.
+  expect(content.style.marginRight).toBe("500px");
+  expect(toasts.style.getPropertyValue("--shell-dock-reserve-right")).toBe("500px");
+  // Panel rules sum the `--oc-*` properties themselves.
+  expect(browser.style.getPropertyValue("--oc-terminal-reserve-right")).toBe("400px");
+  expect(assistant.style.getPropertyValue("--oc-terminal-reserve-right")).toBe("400px");
+
+  separator.dispatchEvent(new CustomEvent("resize-end", { bubbles: true }));
+  expect(reserve("terminal")).toBe("400px");
+  expect(setRoot).toHaveBeenCalledTimes(2);
+  for (const element of [content, toasts, browser, assistant]) {
+    expect(element.getAttribute("style") ?? "").toBe("");
+  }
+  setRoot.mockRestore();
+  controller.dispose();
+  unmount();
+  document.body.replaceChildren();
+  root.removeProperty("--oc-browser-reserve-right");
+  root.removeProperty("--oc-terminal-reserve-right");
+  root.removeProperty("--oc-terminal-reserve-bottom");
+});

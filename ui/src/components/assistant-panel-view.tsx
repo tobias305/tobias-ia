@@ -78,7 +78,7 @@ export function AssistantPanelView(props: {
             onResize={(event: CustomEvent<{ splitRatio: number }>) =>
               state().dockLayout.resize(event)
             }
-            onResize-end={() => state().dockLayout.persist()}
+            onResize-end={() => state().dockLayout.endResize()}
           />
         )}
       </Show>
