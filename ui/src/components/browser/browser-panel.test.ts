@@ -70,6 +70,8 @@ function attachAnnotationOverlay(panel: HTMLElement) {
 describe("Browser panel", () => {
   beforeEach(() => {
     vi.stubGlobal("localStorage", createStorageMock());
+    // A desktop window, so the default dock width leaves the page its minimum.
+    vi.stubGlobal("innerWidth", 1440);
     stubResizeObserver();
   });
 
