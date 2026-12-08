@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { isNativeMacWebChromeHost } from "../app/native-web-chrome.ts";
 import { beginNativeWindowDrag } from "../app/native-window-drag.ts";
 import { shellNavWidthReader } from "../app/shell-nav-width-preview.ts";
 import {
@@ -59,10 +60,13 @@ export const MacosTitlebarControls = defineSolidBridge<Props>(
   "openclaw-macos-titlebar-controls",
   (props, host) => {
     host.style.display = "contents";
-    // Native macOS history controls follow the content column (layout.css).
-    shellNavWidthReader((px) => ({
-      "--shell-native-titlebar-controls-left": `calc(${px} + var(--shell-content-leading-inset))`,
-    }))(host);
+    // These controls follow the content column, except in the standard macOS window,
+    // which keeps them beside the traffic lights (layout.css).
+    if (!isNativeMacWebChromeHost()) {
+      shellNavWidthReader((px) => ({
+        "--shell-native-titlebar-controls-left": `calc(${px} + var(--shell-content-leading-inset))`,
+      }))(host);
+    }
     return (
       <nav
         class={[
