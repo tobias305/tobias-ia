@@ -21,6 +21,7 @@ import { t } from "../lib/reactive/i18n.ts";
 import { projectOwner } from "../lib/reactive/projection.ts";
 import { observeWindowResize } from "../lib/reactive/window-resize.ts";
 import { resolveUiSelectedSessionAgentId } from "../lib/sessions/session-key.ts";
+import { publishShellElement } from "../lib/shell-sidebar-width.ts";
 import { registerToastContainer } from "../lib/toast.ts";
 import { PluginSurface } from "../plugins/control-ui-view.solid.tsx";
 import {
@@ -198,7 +199,10 @@ export function ApplicationShell(props: {
         nativeEmbed={view().nativeEmbed}
       />
       <div
-        ref={(element) => (props.host.shellElement = element)}
+        ref={(element) => {
+          props.host.shellElement = element;
+          publishShellElement(element);
+        }}
         onClick={(event) => {
           if (!shouldHandleNavigationClick(event)) {
             return;

@@ -2,6 +2,7 @@
 
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { publishShellElement } from "../lib/shell-sidebar-width.ts";
 import { cleanupSolid, mountSolid } from "../test-helpers/mount-solid.ts";
 import { flush } from "../test-helpers/solid-settle.ts";
 import { createStorageMock } from "../test-helpers/storage.ts";
@@ -175,9 +176,9 @@ it("lets only the standalone bottom dock own the shared reservation", () => {
 it("leaves the page its minimum width beside a right dock", () => {
   // jsdom's window is 1024 px wide: page minimum 480 px, sidebar 52 px.
   const shell = document.createElement("div");
-  shell.className = "shell";
   shell.style.setProperty("--shell-nav-width", "52px");
   document.body.append(shell);
+  publishShellElement(shell);
   const layout = createLayout("right");
   layout.save({ ...layout.defaults, open: true, width: 800 });
   const dock = createDock("assistant", { layout });

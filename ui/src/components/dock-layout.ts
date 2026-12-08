@@ -1,4 +1,5 @@
 import { observeWindowResize } from "../lib/reactive/window-resize.ts";
+import { readShellSidebarWidth } from "../lib/shell-sidebar-width.ts";
 import type { DockPanelLayoutStore, DockPanelPlacement } from "./dock-panel-layout.ts";
 
 // A right dock leaves the page at least this width, so its header and composer
@@ -25,7 +26,7 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
   const reservesViewport = () => !isFullscreen() && !deps.isEmbedded?.();
   const size = () => (dock.dock === "bottom" ? window.innerHeight : window.innerWidth);
   let widthLimit = deps.layout.maxWidth();
-  /** Reads the sidebar width, so call it before this task writes styles. */
+  /** Reads the sidebar width from computed style, so call it before this task writes styles. */
   const measureWidthLimit = () => {
     let limit = deps.layout.maxWidth();
     if (dock.open && dock.dock === "right" && reservesViewport()) {
@@ -37,11 +38,10 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
             : sum + (Number.parseFloat(root.getPropertyValue(`--oc-${prefix}-reserve-right`)) || 0),
         0,
       );
-      const shell = document.querySelector(".shell");
-      const sidebar = shell
-        ? Number.parseFloat(getComputedStyle(shell).getPropertyValue("--shell-nav-width")) || 0
-        : 0;
-      limit = Math.min(limit, window.innerWidth - sidebar - otherDocks - MIN_PAGE_WIDTH);
+      limit = Math.min(
+        limit,
+        window.innerWidth - readShellSidebarWidth() - otherDocks - MIN_PAGE_WIDTH,
+      );
     }
     widthLimit = Math.max(deps.layout.minWidth, limit);
     return widthLimit;
