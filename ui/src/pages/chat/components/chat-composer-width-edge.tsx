@@ -3,7 +3,7 @@ import { t } from "../../../lib/reactive/i18n.ts";
 import { createLayoutMeasurement } from "../../../lib/reactive/layout-measurement.ts";
 import { createPointerDrag } from "../../../lib/reactive/pointer-drag.ts";
 import { transcriptColumnWidth, type ComposerWidthOptions } from "./chat-composer-width-ref.tsx";
-import { createChatThreadWidthPreview } from "./chat-thread-width-preview.ts";
+import { previewChatThreadWidth } from "./chat-thread-width-preview.ts";
 
 /**
  * Gesture and geometry owner for writable composers, loaded outside chat boot.
@@ -131,14 +131,13 @@ export function ResizeEdge(props: { options: () => ComposerWidthOptions }) {
     const start = host.getBoundingClientRect().width;
     const origin = event.clientX;
     // The root keeps its variable during the drag; see chat-thread-width-preview.ts.
-    const preview = createChatThreadWidthPreview(root);
     let width = start;
     let moved = false;
     const finish = (save: boolean) => {
       dragging = false;
       // Removing the overrides falls back to the root variable, and a save renders the
       // new value there before the next frame.
-      preview.clear();
+      previewChatThreadWidth(undefined);
       if (save && moved && Math.abs(width - start) >= 3) {
         commit(`${width}px`);
       }
@@ -151,7 +150,7 @@ export function ResizeEdge(props: { options: () => ComposerWidthOptions }) {
         }
         moved = true;
         width = clampWidth(start - 2 * delta);
-        preview.apply(width);
+        previewChatThreadWidth({ root, width });
       },
       end: () => finish(true),
       cancel: () => finish(false),

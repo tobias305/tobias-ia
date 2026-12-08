@@ -49,6 +49,7 @@ import type { ChatComposerProps, ChatComposerState } from "./chat-composer-types
 import { ComposerWidthEdge, prepareComposerWidthEdge } from "./chat-composer-width-ref.tsx";
 import { ChatLazyBoundary } from "./chat-lazy-boundary.tsx";
 import { ChatPermissionPicker } from "./chat-permission-picker.tsx";
+import { chatThreadWidthReader } from "./chat-thread-width-preview.ts";
 import { ChatVoiceStatus, ComposerDictationStatus } from "./chat-voice-activity.tsx";
 
 type ChatComposerViewContext = ReturnType<typeof createChatComposerContext>;
@@ -272,7 +273,12 @@ export function renderChatComposerView(
   return (
     <div
       class="agent-chat__composer-shell"
-      ref={[footerControl, (element) => (shell = element), elementRef(props.onComposerShellRef)]}
+      ref={[
+        footerControl,
+        (element) => (shell = element),
+        elementRef(props.onComposerShellRef),
+        chatThreadWidthReader(),
+      ]}
       data-mobile-composer={props.mobileComposer ? "true" : undefined}
       data-composer-editing={mobileEditing() ? "true" : "false"}
       data-composer-resting={mobileResting() ? "true" : undefined}
@@ -283,7 +289,10 @@ export function renderChatComposerView(
     >
       {lifecycle}
       <div class="agent-chat__composer-float" ref={[elementRef(props.onComposerFloatRef)]}>
-        <div class="chat-footer__context" ref={(element) => (state.composerContext = element)}>
+        <div
+          class="chat-footer__context"
+          ref={[(element) => (state.composerContext = element), chatThreadWidthReader()]}
+        >
           {props.footerContent}
           <ComposerTaskSlot
             state={state}

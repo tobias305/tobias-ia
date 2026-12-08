@@ -1,7 +1,7 @@
 import { observeWindowResize } from "../lib/reactive/window-resize.ts";
 import type { DockPanelLayoutStore, DockPanelPlacement } from "./dock-panel-layout.ts";
 import {
-  createDockReservationPreview,
+  startDockReservationPreview,
   type DockReservationPreview,
 } from "./dock-reservation-preview.ts";
 
@@ -140,20 +140,6 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
       );
     },
 
-    /**
-     * A drag frame writes the live reservation only to the elements that read it
-     * (dock-reservation-preview.ts). Writing <html> would restyle the whole page.
-     */
-    previewReservation() {
-      const side = dock.dock === "bottom" ? "bottom" : dock.dock === "right" ? "right" : null;
-      // Closed, embedded, and left/main docks reserve nothing, so no reader changes.
-      if (!side || !reservesViewport() || !deps.isAvailable() || !dock.open) {
-        return;
-      }
-      preview ??= createDockReservationPreview(deps.reservationPrefix);
-      preview.apply(side, side === "bottom" ? dock.height : dock.width);
-    },
-
     resize(event: CustomEvent<{ splitRatio: number }>) {
       const horizontal = dock.dock === "bottom";
       const minimum = horizontal ? deps.layout.minHeight : deps.layout.minWidth;
@@ -164,7 +150,14 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
       } else {
         dock.width = next;
       }
-      dock.previewReservation();
+      // A drag frame writes the live reservation only to its readers; writing
+      // <html> would restyle the whole page. Closed, embedded, and left/main
+      // docks reserve nothing, so no reader changes.
+      const side = horizontal ? "bottom" : dock.dock === "right" ? "right" : null;
+      if (side && reservesViewport() && deps.isAvailable() && dock.open) {
+        preview ??= startDockReservationPreview(deps.reservationPrefix);
+        preview.apply(side, next);
+      }
       deps.onResize?.();
       deps.notify();
     },

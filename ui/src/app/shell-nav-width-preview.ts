@@ -1,3 +1,6 @@
+import { createSignal } from "solid-js";
+import { inlineStyles } from "../lib/reactive/inline-styles.ts";
+
 /**
  * Live sidebar width while the divider is dragged.
  *
@@ -6,69 +9,18 @@
  * chat. During a drag, the width goes only to the elements that read it while the
  * sidebar is expanded. `.shell` receives the new width once, on release.
  *
- * Keep NAV_WIDTH_HOSTS in sync with `var(--shell-nav-width)` consumers that are
- * visible while the sidebar is expanded. A missing host lags until release.
+ * Every element whose own rules read `var(--shell-nav-width)` while the sidebar is
+ * expanded binds a reader. A missing reader lags until release.
  */
-const NAV_WIDTH_HOSTS = [
-  "openclaw-terminal-panel",
-  "openclaw-browser-panel",
-  "openclaw-desktop-panel",
-  ".assistant-panel",
-  "openclaw-toast-host",
-  ".refresh-notice",
-].join(", ");
+/** The shell column width being dragged, including the rail. */
+export const [shellNavPreviewWidth, previewShellNavWidth] = createSignal<number>();
 
-export type ShellNavWidthPreview = {
-  apply(width: number): void;
-  clear(): void;
-};
-
-export function createShellNavWidthPreview(shell: HTMLElement): ShellNavWidthPreview {
-  const nav = shell.querySelector<HTMLElement>(":scope > .shell-nav");
-  const content = shell.querySelector<HTMLElement>(":scope > .content");
-  const hosts = [...document.querySelectorAll<HTMLElement>(NAV_WIDTH_HOSTS)];
-  // Native macOS history controls follow the content column (layout.css).
-  const titlebar = document.querySelector<HTMLElement>("openclaw-macos-titlebar-controls");
-  const written = new Map<HTMLElement, Set<string>>();
-  const write = (element: HTMLElement, property: string, value: string) => {
-    element.style.setProperty(property, value);
-    let properties = written.get(element);
-    if (!properties) {
-      properties = new Set();
-      written.set(element, properties);
-    }
-    properties.add(property);
-  };
-  return {
-    apply(width) {
-      const px = `${width}px`;
-      // `.content` spans every column and insets itself with a border, so the grid
-      // column moves only the sidebar and the notice row.
-      write(shell, "grid-template-columns", `${px} minmax(0, 1fr)`);
-      if (nav) {
-        write(nav, "width", px);
-      }
-      if (content) {
-        write(content, "border-inline-start-width", px);
-      }
-      for (const host of hosts) {
-        write(host, "--shell-nav-width", px);
-      }
-      if (titlebar) {
-        write(
-          titlebar,
-          "--shell-native-titlebar-controls-left",
-          `calc(${px} + var(--shell-content-leading-inset))`,
-        );
-      }
-    },
-    clear() {
-      for (const [element, properties] of written) {
-        for (const property of properties) {
-          element.style.removeProperty(property);
-        }
-      }
-      written.clear();
-    },
-  };
+/** Ref for an element that reads the sidebar width; `style` maps it to properties. */
+export function shellNavWidthReader(
+  style: (px: string) => Readonly<Record<string, string>> = (px) => ({ "--shell-nav-width": px }),
+) {
+  return inlineStyles(() => {
+    const current = shellNavPreviewWidth();
+    return current === undefined ? undefined : style(`${current}px`);
+  });
 }

@@ -48,6 +48,7 @@ import { focusChatComposerFromKeydown } from "../chat/chat-pane-shared.ts";
 import { chatStartupStatusLabel } from "../chat/chat-run-startup.ts";
 import { ChatPermissionPicker } from "../chat/components/chat-permission-picker.tsx";
 import { installChatComposerPickerDismissal } from "../chat/components/chat-picker-overlay.ts";
+import { chatThreadWidthReader } from "../chat/components/chat-thread-width-preview.ts";
 import { ComposerDictationStatus } from "../chat/components/chat-voice-activity.tsx";
 import { DirectDictationView } from "../chat/components/direct-dictation-view.tsx";
 import { CatalogBar } from "./catalog-target-view.tsx";
@@ -281,7 +282,7 @@ function DraftBlock(props: {
       </Show>
       <NewSessionComposer
         contextControls={
-          <div class="new-session-page__triggers">
+          <div class="new-session-page__triggers" ref={chatThreadWidthReader()}>
             <Loading fallback={<PickerSkeleton tray checkout={place().checkoutVisible} />}>
               <NewSessionPlaceControls
                 params={placeOptions()}
@@ -301,6 +302,7 @@ function DraftBlock(props: {
       />
       <Show when={submission().blockedSubmitNotice()}>
         <div
+          ref={chatThreadWidthReader()}
           class="new-session-page__blocked-submit agent-chat__composer-status"
           data-tone="info"
           role="status"

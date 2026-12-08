@@ -29,6 +29,7 @@ import { isChatSendReconnecting } from "./chat-send-presentation.ts";
 import type { ChatComposerNoticesProps, ChatViewNoticesProps } from "./chat-view-notices.tsx";
 import { ChatGPTUsageLimit } from "./chatgpt-usage-limit.tsx";
 import { ChatSendStatus } from "./components/chat-message-send-status-view.tsx";
+import { chatThreadWidthReader } from "./components/chat-thread-width-preview.ts";
 import { RemainingConflictPaths } from "./components/chat-workspace-conflict.tsx";
 import type { ChatRunError } from "./run-lifecycle.ts";
 import type { ProviderPolicyNotice } from "./tool-stream-contract.ts";
@@ -104,6 +105,7 @@ function WorkspaceConflictNotice(props: {
         const commands = createMemo(() => workspaceConflictGitCommands(conflict()));
         return (
           <details
+            ref={chatThreadWidthReader()}
             class="chat-composer-neighbor-card chat-composer-neighbor-card--warn chat-workspace-conflict-notice"
             role="status"
           >
@@ -349,6 +351,7 @@ function ChatErrorNotice(props: {
   );
   return (
     <ToastNotice
+      ref={chatThreadWidthReader()}
       class={props.class ? `chat-error ${props.class}` : "chat-error"}
       toast={toast()}
       action={actions}

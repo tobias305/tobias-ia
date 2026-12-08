@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { createSignal } from "solid-js";
+import { createRoot, createSignal } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanupSolid, mountSolid } from "../test-helpers/mount-solid.ts";
 import { flush } from "../test-helpers/solid-settle.ts";
@@ -8,6 +8,10 @@ import { createStorageMock } from "../test-helpers/storage.ts";
 import { DockResizer } from "./dock-layout-solid.tsx";
 import { createDockLayout, type DockLayout } from "./dock-layout.ts";
 import { createDockPanelLayout, type DockPanelPlacement } from "./dock-panel-layout.ts";
+import {
+  dockPanelReservationReader,
+  shellDockReservationReader,
+} from "./dock-reservation-preview.ts";
 
 function createLayout(
   defaultDock: Exclude<DockPanelPlacement, "main">,
@@ -238,13 +242,21 @@ it("previews a drag on reservation readers and writes <html> once on release", a
   root.setProperty("--oc-browser-reserve-right", "100px");
   document.body.insertAdjacentHTML(
     "beforeend",
-    `<div class="shell"><main class="content"></main><openclaw-toast-host></openclaw-toast-host></div>
+    `<div class="shell"><main class="content"></main></div>
      <openclaw-browser-panel></openclaw-browser-panel><section class="assistant-panel"></section>`,
   );
   const content = document.querySelector<HTMLElement>(".content")!;
-  const toasts = document.querySelector<HTMLElement>("openclaw-toast-host")!;
   const browser = document.querySelector<HTMLElement>("openclaw-browser-panel")!;
   const assistant = document.querySelector<HTMLElement>(".assistant-panel")!;
+  // Stand in for the shell and panel components, which bind these readers.
+  const disposeReaders = createRoot((dispose) => {
+    shellDockReservationReader((side, total) => ({
+      [side === "bottom" ? "margin-bottom" : "margin-right"]: total,
+    }))(content);
+    dockPanelReservationReader(["terminal"])(browser);
+    dockPanelReservationReader(["terminal", "browser", "link-reader"])(assistant);
+    return dispose;
+  });
   const host = { notify: vi.fn() };
   const controller = createDock("terminal", host);
   controller.connect();
@@ -260,12 +272,12 @@ it("previews a drag on reservation readers and writes <html> once on release", a
       }),
     );
   }
+  flush();
   // A drag frame must not restyle the whole page through <html>.
   expect(setRoot).not.toHaveBeenCalled();
   expect(reserve("terminal")).toBe("520px");
   // `.shell` resolves the sum, so `.shell` descendants receive the total.
   expect(content.style.marginRight).toBe("500px");
-  expect(toasts.style.getPropertyValue("--shell-dock-reserve-right")).toBe("500px");
   // Panel rules sum the `--oc-*` properties themselves.
   expect(browser.style.getPropertyValue("--oc-terminal-reserve-right")).toBe("400px");
   expect(assistant.style.getPropertyValue("--oc-terminal-reserve-right")).toBe("400px");
@@ -273,10 +285,12 @@ it("previews a drag on reservation readers and writes <html> once on release", a
   separator.dispatchEvent(new CustomEvent("resize-end", { bubbles: true }));
   expect(reserve("terminal")).toBe("400px");
   expect(setRoot).toHaveBeenCalledTimes(2);
-  for (const element of [content, toasts, browser, assistant]) {
+  flush();
+  for (const element of [content, browser, assistant]) {
     expect(element.getAttribute("style") ?? "").toBe("");
   }
   setRoot.mockRestore();
+  disposeReaders();
   controller.dispose();
   unmount();
   document.body.replaceChildren();

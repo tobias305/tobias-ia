@@ -1,3 +1,6 @@
+import { createSignal } from "solid-js";
+import { inlineStyles } from "../lib/reactive/inline-styles.ts";
+
 /**
  * Live dock reservation while a dock divider is dragged.
  *
@@ -7,8 +10,7 @@
  * non-inherited properties or a custom property on a small host. <html> receives the
  * value once, when the drag ends (dock-layout.ts endResize).
  *
- * Keep the tables below in sync with the CSS consumers. A missing consumer lags until
- * release.
+ * Every consumer binds one of the readers below. A missing reader lags until release.
  */
 export type DockReservationSide = "bottom" | "right";
 
@@ -17,40 +19,25 @@ export type DockReservationSide = "bottom" | "right";
 // `--oc-*` property: readers below `.shell` get the sum itself.
 const SHELL_RESERVE_PREFIXES = ["terminal", "browser", "link-reader", "assistant"];
 
-// Panels whose own position rules read other docks' `--oc-*` properties directly.
-const PANEL_READERS: ReadonlyArray<{ selector: string; reads: readonly string[] }> = [
-  // browser-panel.css
-  { selector: "openclaw-browser-panel", reads: ["terminal"] },
-  // desktop-panel.css
-  { selector: "openclaw-desktop-panel", reads: ["terminal", "browser"] },
-  // link-reader-panel.css
-  { selector: "openclaw-link-reader-panel", reads: ["terminal", "browser", "desktop"] },
-  // assistant-panel.css
-  { selector: ".assistant-panel", reads: ["terminal", "browser", "link-reader"] },
-];
+type Reservation = {
+  prefix: string;
+  side: DockReservationSide;
+  px: number;
+  /** The `.shell` sum, or undefined when this dock is not part of it. */
+  shellTotal?: number;
+};
 
-// Hosts below `.shell` whose own rules read var(--shell-dock-reserve-right):
-// the top-center toast lane (components.css) and the refresh notice (sidebar-update-card.css).
-const SHELL_RESERVE_RIGHT_HOSTS = "openclaw-toast-host, .refresh-notice";
+// One pointer drives at most one dock drag at a time.
+const [reservation, setReservation] = createSignal<Reservation>();
 
 export type DockReservationPreview = {
   apply(side: DockReservationSide, px: number): void;
   clear(): void;
 };
 
-export function createDockReservationPreview(prefix: string): DockReservationPreview {
+export function startDockReservationPreview(prefix: string): DockReservationPreview {
   const root = document.documentElement.style;
-  const panels = PANEL_READERS.filter(({ reads }) => reads.includes(prefix)).flatMap(
-    ({ selector }) => [...document.querySelectorAll<HTMLElement>(selector)],
-  );
-  const shell = SHELL_RESERVE_PREFIXES.includes(prefix)
-    ? document.querySelector<HTMLElement>(".shell")
-    : null;
-  const content = shell?.querySelector<HTMLElement>(":scope > .content");
-  const readOnlyNotice = shell?.querySelector<HTMLElement>(".shell-config-read-only");
-  const rightHosts = shell
-    ? [...shell.querySelectorAll<HTMLElement>(SHELL_RESERVE_RIGHT_HOSTS)]
-    : [];
+  const inShell = SHELL_RESERVE_PREFIXES.includes(prefix);
   // Other docks do not move during this drag; their committed values stay on <html>.
   const shellTotal = (side: DockReservationSide, px: number) =>
     SHELL_RESERVE_PREFIXES.reduce(
@@ -61,44 +48,42 @@ export function createDockReservationPreview(prefix: string): DockReservationPre
           : Number.parseFloat(root.getPropertyValue(`--oc-${name}-reserve-${side}`)) || 0),
       0,
     );
-  const written = new Map<HTMLElement, Set<string>>();
-  const write = (element: HTMLElement, property: string, value: string) => {
-    element.style.setProperty(property, value);
-    let properties = written.get(element);
-    if (!properties) {
-      properties = new Set();
-      written.set(element, properties);
-    }
-    properties.add(property);
-  };
   return {
     apply(side, px) {
-      for (const panel of panels) {
-        write(panel, `--oc-${prefix}-reserve-${side}`, `${px}px`);
-      }
-      if (!shell) {
-        return;
-      }
-      const total = `${shellTotal(side, px)}px`;
-      if (content) {
-        write(content, side === "bottom" ? "margin-bottom" : "margin-right", total);
-      }
-      if (side === "right") {
-        if (readOnlyNotice) {
-          write(readOnlyNotice, "margin-right", total);
-        }
-        for (const host of rightHosts) {
-          write(host, "--shell-dock-reserve-right", total);
-        }
-      }
+      setReservation({
+        prefix,
+        side,
+        px,
+        shellTotal: inShell ? shellTotal(side, px) : undefined,
+      });
     },
     clear() {
-      for (const [element, properties] of written) {
-        for (const property of properties) {
-          element.style.removeProperty(property);
-        }
-      }
-      written.clear();
+      setReservation(undefined);
     },
   };
+}
+
+/** Ref for a dock panel whose own position rules read other docks' `--oc-*` reserves. */
+export function dockPanelReservationReader(reads: readonly string[]) {
+  return inlineStyles(() => {
+    const current = reservation();
+    return current && reads.includes(current.prefix)
+      ? { [`--oc-${current.prefix}-reserve-${current.side}`]: `${current.px}px` }
+      : undefined;
+  });
+}
+
+/**
+ * Ref for an element below `.shell` that reads the summed reservation.
+ * `style` maps the side and the sum to the properties its own rules use.
+ */
+export function shellDockReservationReader(
+  style: (side: DockReservationSide, total: string) => Readonly<Record<string, string>> | undefined,
+) {
+  return inlineStyles(() => {
+    const current = reservation();
+    return current?.shellTotal === undefined
+      ? undefined
+      : style(current.side, `${current.shellTotal}px`);
+  });
 }

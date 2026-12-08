@@ -1,3 +1,4 @@
+import { createRoot, flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { page } from "vitest/browser";
 import {
@@ -12,6 +13,7 @@ import {
 } from "./components/chat-composer-dom.ts";
 import { prepareComposerWidthEdge } from "./components/chat-composer-width-ref.tsx";
 import { resetChatComposerState } from "./components/chat-composer.tsx";
+import { chatThreadWidthReader } from "./components/chat-thread-width-preview.ts";
 import baseStyles from "../../styles/base.css?inline";
 import surfaceStyles from "../../styles/chat/composer-surface.css?inline";
 import composerStyles from "../../styles/chat/composer.css?inline";
@@ -349,6 +351,14 @@ describe("composer layout", () => {
           container.replaceWith(root);
           root.querySelector(".chat-footer")!.append(container);
           container.style.display = "contents";
+          // Stands in for the transcript, which binds the column in production.
+          const column = root.querySelector<HTMLElement>(".chat-thread-inner")!;
+          onTestFinished(
+            createRoot((dispose) => {
+              chatThreadWidthReader("max-width")(column);
+              return dispose;
+            }),
+          );
         }
         root.style.setProperty("--chat-thread-max-width", width ?? "");
         renderComposerInto(container, props);
@@ -467,6 +477,7 @@ describe("composer layout", () => {
         }
         window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 7, clientX: 350 }));
         window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
+        flush();
         expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe(saved);
         expect(f.onWidthChange).not.toHaveBeenCalled();
         expect(f.input().getBoundingClientRect().width).toBe(1081);
@@ -506,6 +517,8 @@ describe("composer layout", () => {
       // Release flushes the last move without waiting for a frame and saves it.
       move(350);
       window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
+      // The preview and the saved width reach the DOM in the same flush.
+      flush();
       expect(f.onWidthChange).toHaveBeenCalledExactlyOnceWith("981px");
       expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("981px");
       expect(shell.style.getPropertyValue("--chat-thread-max-width")).toBe("");
@@ -603,6 +616,7 @@ describe("composer layout", () => {
       expect(column.style.maxWidth).toBe("1001px");
       disposeComposer(container);
       window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
+      flush();
       expect(column.style.maxWidth).toBe("");
       expect(root.style.getPropertyValue("--chat-thread-max-width")).toBe("1061px");
       expect(f.onWidthChange).toHaveBeenCalledTimes(1);
