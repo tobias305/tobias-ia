@@ -174,7 +174,6 @@ it("lets only the standalone bottom dock own the shared reservation", () => {
 });
 
 it("leaves the page its minimum width beside a right dock", () => {
-  // jsdom's window is 1024 px wide: page minimum 480 px, sidebar 52 px.
   const shell = document.createElement("div");
   shell.style.setProperty("--shell-nav-width", "52px");
   document.body.append(shell);
@@ -184,12 +183,10 @@ it("leaves the page its minimum width beside a right dock", () => {
   const dock = createDock("assistant", { layout });
   dock.connect();
   expect(dock.width).toBe(1024 - 52 - 480);
-  // Another open right dock takes its share of the page first.
   document.documentElement.style.setProperty("--oc-terminal-reserve-right", "100px");
   dock.resize(new CustomEvent("resize", { detail: { splitRatio: 0 } }));
   expect(dock.width).toBe(1024 - 52 - 100 - 480);
   expect(reserve("assistant")).toBe(`${1024 - 52 - 100 - 480}px`);
-  // When the page can't keep its minimum, the dock keeps its own.
   document.documentElement.style.setProperty("--oc-terminal-reserve-right", "400px");
   dock.setOpen(false);
   dock.setOpen(true);

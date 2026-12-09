@@ -2,10 +2,7 @@ import { observeWindowResize } from "../lib/reactive/window-resize.ts";
 import { readShellSidebarWidth } from "../lib/shell-sidebar-width.ts";
 import type { DockPanelLayoutStore, DockPanelPlacement } from "./dock-panel-layout.ts";
 
-// A right dock leaves the page at least this width, so its header and composer
-// stay usable. Narrower windows fall back to the dock's own minimum width.
 const MIN_PAGE_WIDTH = 480;
-// The right docks that narrow the page, as summed in --shell-dock-reserve-right.
 const PAGE_RESERVATIONS = ["terminal", "browser", "link-reader", "assistant"];
 
 /** Geometry and open intent stay synchronous for panel actions and persistence. */
@@ -26,7 +23,6 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
   const reservesViewport = () => !isFullscreen() && !deps.isEmbedded?.();
   const size = () => (dock.dock === "bottom" ? window.innerHeight : window.innerWidth);
   let widthLimit = deps.layout.maxWidth();
-  /** Reads the sidebar width from computed style, so call it before this task writes styles. */
   const measureWidthLimit = () => {
     let limit = deps.layout.maxWidth();
     if (dock.open && dock.dock === "right" && reservesViewport()) {
@@ -186,7 +182,6 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
       const horizontal = dock.dock === "bottom";
       const viewportSize = size();
       const minimum = horizontal ? deps.layout.minHeight : deps.layout.minWidth;
-      // Rendering follows style writes, so use the limit measured before them.
       const maximum = horizontal ? deps.layout.maxHeight() : widthLimit;
       const current = horizontal ? dock.height : dock.width;
       return {

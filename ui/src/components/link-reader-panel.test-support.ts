@@ -96,7 +96,6 @@ export async function expectTitle(panel: Panel, title: string) {
 export function setupLinkReaderPanelTests() {
   beforeEach(() => {
     vi.stubGlobal("localStorage", createStorageMock());
-    // A desktop window, so the default dock width leaves the page its minimum.
     vi.stubGlobal("innerWidth", 1440);
     // Section selection owns these requests; no viewport preload is admitted here.
     vi.stubGlobal(
