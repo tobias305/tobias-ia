@@ -731,6 +731,7 @@ const ToolsMediaAudioSchema = ToolsMediaCapabilitySchema.unwrap()
      * Default: '📝 "{transcript}"'
      */
     echoFormat: z.string().optional(),
+    echoSilent: z.boolean().optional(),
   })
   .optional();
 
