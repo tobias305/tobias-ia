@@ -2,6 +2,7 @@
 
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { publishShellElement } from "../lib/shell-sidebar-width.ts";
 import { cleanupSolid, mountSolid } from "../test-helpers/mount-solid.ts";
 import { flush } from "../test-helpers/solid-settle.ts";
 import { createStorageMock } from "../test-helpers/storage.ts";
@@ -170,6 +171,29 @@ it("lets only the standalone bottom dock own the shared reservation", () => {
   expect(reservation()).toEqual({ bottom: "320px", right: "0px" });
   standalone.dispose();
   expect(reservation()).toEqual(cleared);
+});
+
+it("leaves the page its minimum width beside a right dock", () => {
+  const shell = document.createElement("div");
+  shell.style.setProperty("--shell-nav-width", "52px");
+  document.body.append(shell);
+  publishShellElement(shell);
+  const layout = createLayout("right");
+  layout.save({ ...layout.defaults, open: true, width: 800 });
+  const dock = createDock("assistant", { layout });
+  dock.connect();
+  expect(dock.width).toBe(1024 - 52 - 480);
+  document.documentElement.style.setProperty("--oc-terminal-reserve-right", "100px");
+  dock.resize(new CustomEvent("resize", { detail: { splitRatio: 0 } }));
+  expect(dock.width).toBe(1024 - 52 - 100 - 480);
+  expect(reserve("assistant")).toBe(`${1024 - 52 - 100 - 480}px`);
+  document.documentElement.style.setProperty("--oc-terminal-reserve-right", "400px");
+  dock.setOpen(false);
+  dock.setOpen(true);
+  expect(dock.width).toBe(320);
+  dock.dispose();
+  shell.remove();
+  document.documentElement.style.removeProperty("--oc-terminal-reserve-right");
 });
 
 it("resizes and restores a width without reserving the global viewport", async () => {

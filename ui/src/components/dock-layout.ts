@@ -1,5 +1,9 @@
 import { observeWindowResize } from "../lib/reactive/window-resize.ts";
+import { readShellSidebarWidth } from "../lib/shell-sidebar-width.ts";
 import type { DockPanelLayoutStore, DockPanelPlacement } from "./dock-panel-layout.ts";
+
+const MIN_PAGE_WIDTH = 480;
+const PAGE_RESERVATIONS = ["terminal", "browser", "link-reader", "assistant"];
 
 /** Geometry and open intent stay synchronous for panel actions and persistence. */
 export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
@@ -18,6 +22,29 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
   // Embedded/fullscreen parents own geometry; only standalone docks reserve the viewport.
   const reservesViewport = () => !isFullscreen() && !deps.isEmbedded?.();
   const size = () => (dock.dock === "bottom" ? window.innerHeight : window.innerWidth);
+  let widthLimit = deps.layout.maxWidth();
+  const measureWidthLimit = () => {
+    let limit = deps.layout.maxWidth();
+    if (dock.open && dock.dock === "right" && reservesViewport()) {
+      const root = document.documentElement.style;
+      const otherDocks = PAGE_RESERVATIONS.reduce(
+        (sum, prefix) =>
+          prefix === deps.reservationPrefix
+            ? sum
+            : sum + (Number.parseFloat(root.getPropertyValue(`--oc-${prefix}-reserve-right`)) || 0),
+        0,
+      );
+      limit = Math.min(
+        limit,
+        window.innerWidth - readShellSidebarWidth() - otherDocks - MIN_PAGE_WIDTH,
+      );
+    }
+    widthLimit = Math.max(deps.layout.minWidth, limit);
+    return widthLimit;
+  };
+  const fitWidth = () => {
+    dock.width = Math.min(dock.width, measureWidthLimit());
+  };
   const dock = {
     open: false,
     dock: deps.layout.defaults.dock,
@@ -35,9 +62,10 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
       dock.dock = layout.dock;
       dock.height = layout.height;
       dock.width = Math.min(layout.width, deps.layout.maxWidth());
+      fitWidth();
       stopResize = observeWindowResize(window, () => {
         const height = Math.min(dock.height, deps.layout.maxHeight());
-        const width = Math.min(dock.width, deps.layout.maxWidth());
+        const width = Math.min(dock.width, measureWidthLimit());
         if (height === dock.height && width === dock.width) {
           return;
         }
@@ -61,6 +89,9 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
 
     setOpen(open: boolean, persist = true) {
       dock.open = open;
+      if (open) {
+        fitWidth();
+      }
       dock.syncReservation();
       if (persist) {
         dock.persist();
@@ -95,6 +126,7 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
 
     setDock(placement: TDock, persist = true) {
       dock.dock = placement;
+      fitWidth();
       dock.syncReservation();
       if (persist) {
         dock.persist();
@@ -131,7 +163,7 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
     resize(event: CustomEvent<{ splitRatio: number }>) {
       const horizontal = dock.dock === "bottom";
       const minimum = horizontal ? deps.layout.minHeight : deps.layout.minWidth;
-      const maximum = horizontal ? deps.layout.maxHeight() : deps.layout.maxWidth();
+      const maximum = horizontal ? deps.layout.maxHeight() : measureWidthLimit();
       const next = Math.min(maximum, Math.max(minimum, (1 - event.detail.splitRatio) * size()));
       if (horizontal) {
         dock.height = next;
@@ -150,7 +182,7 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
       const horizontal = dock.dock === "bottom";
       const viewportSize = size();
       const minimum = horizontal ? deps.layout.minHeight : deps.layout.minWidth;
-      const maximum = horizontal ? deps.layout.maxHeight() : deps.layout.maxWidth();
+      const maximum = horizontal ? deps.layout.maxHeight() : widthLimit;
       const current = horizontal ? dock.height : dock.width;
       return {
         orientation: horizontal ? ("horizontal" as const) : ("vertical" as const),
