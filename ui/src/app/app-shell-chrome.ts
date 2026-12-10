@@ -69,7 +69,6 @@ import {
 } from "./native-web-chrome.ts";
 import { NavDrawerSwipeLoader } from "./nav-drawer-swipe-loader.ts";
 import {
-  NAVIGATION_RAIL_WIDTH,
   dismissNavigationTransientSurfaces,
   handleNavDrawerKeydown,
   setToastInNavDrawer,
@@ -79,7 +78,6 @@ import {
   type ShellNavigationSurfaces,
 } from "./navigation-surface.ts";
 import { isCustodianPanelAvailable, isHomePanelAvailable } from "./panel-availability.ts";
-import { NAV_WIDTH_MAX, NAV_WIDTH_MIN } from "./settings.ts";
 import { retryStaleChunkReloadWhenReachable } from "./stale-chunk-reload.ts";
 
 let nativeCommandsOwner: (() => void)[] | undefined;
@@ -286,22 +284,6 @@ export class ShellChromeOwner {
     if (drawerWasOpen && options.restoreFocus) {
       requestAnimationFrame(() => this.restoreFocusTo(trigger));
     }
-  };
-
-  readonly resizeNavigation = (splitRatio: number): void => {
-    const host = this.host;
-    const shell = host.shellElement;
-    const context = host.context;
-    if (!shell || !context) {
-      return;
-    }
-    const railWidth = shell.classList.contains("shell--navigation-rail")
-      ? NAVIGATION_RAIL_WIDTH
-      : 0;
-    const navWidth = Math.round(
-      Math.min(NAV_WIDTH_MAX, Math.max(NAV_WIDTH_MIN, splitRatio * shell.clientWidth - railWidth)),
-    );
-    context.navigation.update({ navWidth });
   };
 
   readonly handleNativeToggleSearch = (event: Event): void => {

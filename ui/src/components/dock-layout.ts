@@ -1,5 +1,9 @@
 import { observeWindowResize } from "../lib/reactive/window-resize.ts";
 import type { DockPanelLayoutStore, DockPanelPlacement } from "./dock-panel-layout.ts";
+import {
+  startDockReservationPreview,
+  type DockReservationPreview,
+} from "./dock-reservation-preview.ts";
 
 /** Geometry and open intent stay synchronous for panel actions and persistence. */
 export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
@@ -14,6 +18,11 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
   let suppressed = false;
   let persistedOpen = false;
   let stopResize: (() => void) | undefined;
+  let preview: DockReservationPreview | undefined;
+  const clearPreview = () => {
+    preview?.clear();
+    preview = undefined;
+  };
   const isFullscreen = () => deps.isFullscreen?.() === true;
   // Embedded/fullscreen parents own geometry; only standalone docks reserve the viewport.
   const reservesViewport = () => !isFullscreen() && !deps.isEmbedded?.();
@@ -52,6 +61,7 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
     dispose() {
       stopResize?.();
       stopResize = undefined;
+      clearPreview();
       if (reservesViewport()) {
         const root = document.documentElement.style;
         root.setProperty(`--oc-${deps.reservationPrefix}-reserve-bottom`, "0px");
@@ -113,6 +123,8 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
     },
 
     syncReservation() {
+      // <html> receives the committed value in this same task, so no frame sees a gap.
+      clearPreview();
       if (!reservesViewport()) {
         return;
       }
@@ -138,9 +150,26 @@ export function createDockLayout<TDock extends DockPanelPlacement>(deps: {
       } else {
         dock.width = next;
       }
-      dock.syncReservation();
+      // A drag frame writes the live reservation only to its readers; writing
+      // <html> would restyle the whole page. Closed, embedded, and left/main
+      // docks reserve nothing, so no reader changes.
+      const side = horizontal ? "bottom" : dock.dock === "right" ? "right" : null;
+      if (side && reservesViewport() && deps.isAvailable() && dock.open) {
+        preview ??= startDockReservationPreview(deps.reservationPrefix);
+        preview.apply(side, next);
+      }
       deps.onResize?.();
       deps.notify();
+    },
+
+    /** Divider resize-end: write the reservation to <html> once and save the size. */
+    endResize() {
+      // No preview means nothing to commit. Unmounting mid-drag ends the drag after
+      // dispose(), which already cleared the reservation.
+      if (preview) {
+        dock.syncReservation();
+      }
+      dock.persist();
     },
 
     get resizer() {
