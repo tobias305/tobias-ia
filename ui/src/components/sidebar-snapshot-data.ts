@@ -143,6 +143,8 @@ export const sidebarSnapshotSchema = json.object({
       id: text,
       name: text,
       mainKey: text,
+      lastActiveAt: optionalNumber,
+      unread: optionalBoolean,
       avatar: optionalNullableText,
       textAvatar: optionalNullableText,
       role: optionalText,
