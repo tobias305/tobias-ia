@@ -145,6 +145,7 @@ import { createReplyOperation } from "../../sessions/session-controller.js";
 import { createOutboundTestPlugin, createTestRegistry } from "../../test-utils/channel-plugins.js";
 import { resolveCronDeliveryPlan } from "../delivery-plan.js";
 import { makeCfg, withTempCronHome } from "../isolated-agent.test-harness.js";
+import { createCronAgentWatchdog } from "../service/agent-watchdog.js";
 import type { CronDelivery } from "../types.js";
 import { waitForCronDeliveryConversation } from "./delivery-dispatch-policy.js";
 import type { DispatchCronDeliveryParams } from "./delivery-dispatch-types.js";
@@ -363,6 +364,51 @@ describe("dispatchCronDelivery", () => {
         expect(send).toHaveBeenCalledTimes(1);
       } finally {
         answerDelivered?.();
+        turn.complete();
+      }
+    });
+
+    it("does not spend the job's time budget while it waits for that chat", async () => {
+      // A finished report must not be aborted by a short job timeout because someone else's turn
+      // is still running in the chat it posts into.
+      const run = new AbortController();
+      const watchdog = createCronAgentWatchdog({
+        deferUntilRunner: false,
+        jobTimeoutMs: 150,
+        triggerTimeout: (reason) => run.abort(new Error(reason)),
+      });
+      const turn = chatTurn("agent:main:telegram:direct:123456");
+      try {
+        watchdog.start();
+        const params = makeBaseParams({ synthesizedText: "Daily report" });
+        params.abortSignal = run.signal;
+        params.onLaneWait = (info) =>
+          info?.waiting === false ? watchdog.noteLaneAdmitted() : watchdog.noteLaneWait();
+        const pending = dispatchCronDelivery(params);
+        await settle();
+        expect(run.signal.aborted).toBe(false);
+        turn.complete();
+        expectDelivered(await pending);
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally {
+        turn.complete();
+        watchdog.dispose();
+      }
+    });
+
+    it("still stops when the run is cancelled while it waits", async () => {
+      const run = new AbortController();
+      const turn = chatTurn("agent:main:telegram:direct:123456");
+      try {
+        const params = makeBaseParams({ synthesizedText: "Daily report" });
+        params.abortSignal = run.signal;
+        const pending = dispatchCronDelivery(params);
+        await settle();
+        run.abort(new Error("cancelled by operator"));
+        const state = await pending;
+        expect(state.delivered).not.toBe(true);
+        expect(send).not.toHaveBeenCalled();
+      } finally {
         turn.complete();
       }
     });

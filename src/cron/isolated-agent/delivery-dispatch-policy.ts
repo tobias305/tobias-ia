@@ -436,7 +436,10 @@ const CRON_ANNOUNCE_CONVERSATION_WAIT_MS = 5 * 60_000;
  * before they start, and their own run is the active turn there, so they never wait here.
  */
 export async function waitForCronDeliveryConversation(
-  params: Pick<DispatchCronDeliveryParams, "job" | "resolvedDelivery" | "abortSignal">,
+  params: Pick<
+    DispatchCronDeliveryParams,
+    "job" | "resolvedDelivery" | "abortSignal" | "onLaneWait"
+  >,
   timeoutMs = CRON_ANNOUNCE_CONVERSATION_WAIT_MS,
 ): Promise<"idle" | "waited" | "timed-out"> {
   const conversation = params.resolvedDelivery.ok
@@ -451,20 +454,27 @@ export async function waitForCronDeliveryConversation(
   ) {
     return "idle";
   }
-  const deadline = Date.now() + timeoutMs;
-  const signal = params.abortSignal;
-  if (!(await waitForSessionRunIdle(conversation, timeoutMs, { signal }))) {
-    return "timed-out";
-  }
-  const remainingMs = deadline - Date.now();
-  if (findSessionControllerEntries(conversation).some((entry) => entry.followupBarrier)) {
-    if (remainingMs <= 0) {
+  // The run's work is done; waiting for someone else's turn must not spend its job budget, or a
+  // short timeout would abort a finished report. Explicit cancellation still ends the wait.
+  params.onLaneWait?.({ waiting: true, stage: "delivery-conversation" });
+  try {
+    const deadline = Date.now() + timeoutMs;
+    const signal = params.abortSignal;
+    if (!(await waitForSessionRunIdle(conversation, timeoutMs, { signal }))) {
       return "timed-out";
     }
-    const answer = await waitForReplyRunFollowupAdmission(conversation, remainingMs, { signal });
-    if (!answer.settled) {
-      return "timed-out";
+    const remainingMs = deadline - Date.now();
+    if (findSessionControllerEntries(conversation).some((entry) => entry.followupBarrier)) {
+      if (remainingMs <= 0) {
+        return "timed-out";
+      }
+      const answer = await waitForReplyRunFollowupAdmission(conversation, remainingMs, { signal });
+      if (!answer.settled) {
+        return "timed-out";
+      }
     }
+    return "waited";
+  } finally {
+    params.onLaneWait?.({ waiting: false, stage: "delivery-conversation" });
   }
-  return "waited";
 }

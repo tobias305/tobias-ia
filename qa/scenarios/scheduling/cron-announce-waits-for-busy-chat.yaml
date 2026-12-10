@@ -13,6 +13,7 @@ scenario:
     - In the delivery chat, the answer to the running question arrives before the scheduled report.
     - With the busy turn in a different chat, the report arrives before that chat's answer.
     - The delivery chat receives the report exactly once, and each answer stays in the chat that asked.
+    - The job's 4-second timeout, shorter than the busy turn, does not abort the finished report while it waits.
   docsRefs:
     - docs/automation/cron-jobs/delivery.md
     - docs/channels/qa-channel.md
@@ -96,6 +97,8 @@ flow:
                     wakeMode: now
                     payload:
                       kind: agentTurn
+                      # Shorter than the busy turn, so waiting for the chat must not spend it.
+                      timeoutSeconds: 4
                       message:
                         expr: "`Busy chat announce QA report ${tag}`"
                     delivery:
