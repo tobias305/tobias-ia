@@ -12,7 +12,6 @@ import {
   type SystemAgentSession,
   type SystemAgentTurnRunner,
 } from "./agent-turn.js";
-import type { SystemAgentApprovalClassifier } from "./approval-intent.js";
 import type { SystemAgentAssistantTurn } from "./assistant.js";
 import { SystemAgentChatHistory } from "./chat-history.js";
 import {
@@ -23,7 +22,7 @@ import {
 import {
   applyTurnDirective,
   agentHandoffReturnHint,
-  approvalQuestion,
+  createSystemAgentApprovalReply,
   createCaptureRuntime,
   formatSystemAgentTurnInput,
   finishSystemAgentPersistentOperation,
@@ -89,7 +88,6 @@ export type SystemAgentChatEngineOptions = {
   yes?: boolean;
   deps?: SystemAgentCommandDeps;
   runAgentTurn?: SystemAgentTurnRunner;
-  classifyApproval?: SystemAgentApprovalClassifier;
   surface?: "cli" | "gateway";
   operatorApprovalOnly?: boolean;
   requesterAgentId?: string;
@@ -419,9 +417,7 @@ export class SystemAgentChatEngine {
       return await this.runOperation(typed);
     }
 
-    const intent = this.options.operatorApprovalOnly
-      ? "other"
-      : await this.classifyApprovalIntent(text);
+    const intent = this.options.operatorApprovalOnly ? "other" : this.classifyApprovalIntent(text);
     if (this.pending) {
       if (intent === "approve") {
         if (!this.pendingExactConfig) {
@@ -449,24 +445,10 @@ export class SystemAgentChatEngine {
     );
   }
 
-  private async classifyApprovalIntent(text: string): Promise<SystemAgentApprovalIntent> {
-    const literal = classifySystemAgentApprovalText(text);
-    if (this.pendingExactConfig && literal !== "other") {
-      return literal;
-    }
+  private classifyApprovalIntent(text: string): SystemAgentApprovalIntent {
     const hasProposal =
-      this.pending !== null || this.inferenceRuntime.session.proposalRef.current !== undefined;
-    if (!hasProposal) {
-      return "other";
-    }
-    const classify =
-      this.options.classifyApproval ??
-      (await import("./approval-intent.js")).classifySystemAgentApprovalIntent;
-    return await classify({
-      message: text,
-      ...(this.pending ? { proposal: describeSystemAgentPersistentOperation(this.pending) } : {}),
-      verifiedInference: this.inferenceRuntime.binding,
-    });
+      this.pending !== null || this.inference?.session.proposalRef.current !== undefined;
+    return hasProposal ? classifySystemAgentApprovalText(text) : "other";
   }
 
   private async applyPendingProposal(pending: SystemAgentOperation): Promise<SystemAgentChatReply> {
@@ -656,15 +638,13 @@ export class SystemAgentChatEngine {
       if (recordedOperation.kind === "template-install") {
         this.pendingDescription = proposal.message;
       }
-      return {
-        text: [
-          capture.read(),
-          this.options.operatorApprovalOnly ? undefined : approvalQuestion(recordedOperation),
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
-        action: "none",
-      };
+      return this.options.operatorApprovalOnly
+        ? { text: capture.read(), action: "none" }
+        : createSystemAgentApprovalReply(
+            recordedOperation,
+            capture.read(),
+            this.pendingDescription,
+          );
     }
     if (isPersistentSystemAgentOperation(recordedOperation)) {
       return await this.applyApprovedPersistentOperation(recordedOperation, undefined, exactConfig);
