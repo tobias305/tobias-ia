@@ -2,7 +2,7 @@ import {
   normalizeOptionalString,
   normalizeOptionalThreadValue,
 } from "@openclaw/normalization-core/string-coerce";
-import type { ChatType } from "../channels/chat-type.js";
+import { normalizeChatType, type ChatType } from "../channels/chat-type.js";
 import type { ReplyToMode } from "../config/types.base.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { McpCurrentConversationOrigin } from "../gateway/mcp-grant-store.js";
@@ -30,6 +30,7 @@ const KIND_PREFIX_TO_CHAT_TYPE: ReadonlyMap<string, ChatType> = new Map([
 
 // Matches one leading `<alpha-token>:` wrapper at a time.
 const GENERIC_PREFIX_PATTERN = /^[a-z][a-z0-9_-]*:/i;
+const TELEGRAM_TARGET_PATTERN = /^(-?[1-9]\d*)(?::(?:(direct-topic|topic):)?([1-9]\d*))?$/i;
 
 function inferPeerKindFromBareId(value: string): ChatType | undefined {
   if (value.startsWith("@")) {
@@ -81,6 +82,31 @@ function extractRequesterPeer(
   return { peerId: value || undefined, peerKind: inferredKind };
 }
 
+function isTelegramPrivateTopic(
+  target: string | undefined,
+  threadId: string | number | undefined,
+  chatType: ChatType | undefined,
+): boolean {
+  const value =
+    target
+      ?.trim()
+      .replace(/^(?:telegram|tg):/i, "")
+      .trim() ?? "";
+  const prefix = GENERIC_PREFIX_PATTERN.exec(value)?.[0].toLowerCase();
+  const kind = prefix ? KIND_PREFIX_TO_CHAT_TYPE.get(prefix) : undefined;
+  const match = TELEGRAM_TARGET_PATTERN.exec(
+    prefix && kind ? value.slice(prefix.length).trim() : value,
+  );
+  if (match?.[1]?.startsWith("-") || (kind && kind !== "direct")) {
+    return false;
+  }
+  const embedded = Boolean(match?.[3] && match[2]?.toLowerCase() !== "direct-topic");
+  return (
+    (normalizeOptionalThreadValue(threadId) !== undefined || embedded) &&
+    (kind ?? normalizeChatType(chatType) ?? (match ? "direct" : undefined)) === "direct"
+  );
+}
+
 export function resolveRequesterOriginForChild(params: {
   cfg: OpenClawConfig;
   targetAgentId: string;
@@ -89,6 +115,7 @@ export function resolveRequesterOriginForChild(params: {
   requesterAccountId?: string;
   requesterTo?: string;
   requesterThreadId?: string | number;
+  requesterChatType?: ChatType;
   requesterGroupSpace?: string | null;
   requesterMemberRoleIds?: string[];
 }) {
@@ -96,12 +123,18 @@ export function resolveRequesterOriginForChild(params: {
     params.requesterChannel,
     params.requesterTo,
   );
+  const preserveRequesterAccount =
+    params.requesterChannel?.trim().toLowerCase() === "telegram" &&
+    Boolean(normalizeOptionalString(params.requesterAccountId)) &&
+    isTelegramPrivateTopic(params.requesterTo, params.requesterThreadId, params.requesterChatType);
   const rawPeerIdAlias = params.requesterTo?.trim();
   // Same-agent spawns must keep the caller's active inbound account, not
   // re-resolve via bindings that may select a different account for the same
   // agent/channel.
   const boundAccountId =
-    params.requesterChannel && params.targetAgentId !== params.requesterAgentId
+    params.requesterChannel &&
+    params.targetAgentId !== params.requesterAgentId &&
+    !preserveRequesterAccount
       ? resolveFirstBoundAccountId({
           cfg: params.cfg,
           channelId: params.requesterChannel,
@@ -128,6 +161,7 @@ export type SpawnRequesterConversationSource = {
   currentMessagingTarget?: string;
   currentChannelId?: string;
   currentThreadTs?: string | number;
+  currentChatType?: ChatType;
   currentConversationOrigin?: McpCurrentConversationOrigin;
 };
 
