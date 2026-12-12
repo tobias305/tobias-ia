@@ -172,6 +172,13 @@ describe("createTelegramIngressMonitor", () => {
       message: "query is too old",
     },
     {
+      name: "oversized callback reply",
+      callback: true,
+      error: telegramSendError(400, "Bad Request: message is too long"),
+      reason: "message-too-long",
+      message: "message is too long",
+    },
+    {
       name: "blocked Telegram recipient",
       error: telegramSendError(403, "Forbidden: bot was blocked by the user"),
       reason: "recipient-unreachable",

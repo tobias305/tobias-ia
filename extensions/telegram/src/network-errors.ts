@@ -294,6 +294,12 @@ export function isTelegramEditTargetMissingError(err: unknown): boolean {
   return EDIT_TARGET_MISSING_RE.test(formatErrorMessage(err));
 }
 
+const MESSAGE_TOO_LONG_RE = /400:\s*Bad Request:\s*message is too long|MESSAGE_TOO_LONG/i;
+
+export function isTelegramMessageTooLongError(err: unknown): boolean {
+  return MESSAGE_TOO_LONG_RE.test(formatErrorMessage(err));
+}
+
 /** Returns true for HTTP 4xx client errors (Telegram explicitly rejected, not applied). */
 export function isTelegramClientRejection(err: unknown): boolean {
   return hasTelegramErrorCode(err, (code) => code >= 400 && code < 500);
