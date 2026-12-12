@@ -11,6 +11,7 @@ import {
   createDiagnosticEmbeddedRunOwner,
   closeDiagnosticEmbeddedRunOwner,
 } from "../../logging/diagnostic-run-activity.js";
+import { recordResolvedSessionTurn } from "../../logging/session-turn-health.js";
 import {
   LEGACY_IMPLICIT_AGENT_ID,
   normalizeAgentId,
@@ -22,6 +23,11 @@ import {
   markReplyOperationExecutionStarted,
 } from "../../sessions/session-controller.state.js";
 import type { EmbeddedAgentRunResult } from "../embedded-agent-runner.js";
+import {
+  hasVisibleAgentPayload,
+  hasCompletedSourceReplyDeliveryEvidence,
+} from "../embedded-agent-runner/delivery-evidence.js";
+import { isSignalTimeoutReason } from "../failover-error.js";
 import { assertModelFallbackTranscriptContinuable } from "../model-fallback-transcript-continuation.js";
 import {
   withGatewayToolCallerIdentity,
@@ -29,6 +35,7 @@ import {
 } from "../tools/gateway-caller-context.js";
 import { isClaudeCliBackend } from "./cli-run-settlement.js";
 import {
+  classifyCliRunFailure,
   runClaudeCliAgentTurnWithDiagnostics,
   type ClaudeCliRunDiagnosticLifecycle,
 } from "./run-diagnostics.js";
@@ -112,7 +119,7 @@ export async function runWithCliTurn(
       try {
         admittedParams.currentInboundContext =
           readGoalContinuationContext(params) ?? params.currentInboundContext;
-        return await withGatewayToolCallerIdentity(
+        const result = await withGatewayToolCallerIdentity(
           caller && { ...caller, watchdogAttempt: diagnosticOwner.watchdogAttempt },
           () =>
             withAgentRunLifecycleGeneration(lifecycleGeneration, () =>
@@ -126,6 +133,34 @@ export async function runWithCliTurn(
                 : run(admittedParams),
             ),
         );
+        const { meta } = result;
+        const timedOut =
+          meta.timeoutPhase !== undefined ||
+          meta.stopReason === "timeout" ||
+          (signal.aborted && isSignalTimeoutReason(signal.reason));
+        const failed = timedOut || (!meta.aborted && Boolean(meta.error));
+        const outcome = failed
+          ? "error"
+          : meta.aborted || meta.livenessState === "blocked"
+            ? "interrupted"
+            : "completed";
+        const replied =
+          outcome === "completed" &&
+          !meta.yielded &&
+          !meta.continuationPending &&
+          meta.livenessState !== "paused" &&
+          (hasCompletedSourceReplyDeliveryEvidence(result) ||
+            (meta.terminalReply
+              ? meta.terminalReply.disposition === "visible"
+              : hasVisibleAgentPayload(result)));
+        recordResolvedSessionTurn(params.runId, outcome, replied ? meta.durationMs : undefined);
+        return result;
+      } catch (error) {
+        recordResolvedSessionTurn(
+          params.runId,
+          classifyCliRunFailure(error, signal) === "aborted" ? "interrupted" : "error",
+        );
+        throw error;
       } finally {
         if (ownedDiagnostics) {
           closeDiagnosticEmbeddedRunOwner(diagnosticOwner);
