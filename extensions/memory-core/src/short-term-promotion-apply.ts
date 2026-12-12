@@ -65,6 +65,7 @@ type ApplyShortTermPromotionsOptions = PromotionThresholdOptions & {
   workspaceDir: string;
   workspaceFileMode?: WorkspaceFileMode;
   candidates: PromotionCandidate[];
+  onInvalidUtf8?: (sourcePath: string, error: string) => void;
   limit?: number;
   nowMs?: number;
   timezone?: string;
@@ -327,7 +328,11 @@ export async function applyShortTermPromotions(
   const plannedSourceFingerprints = new Map<string, string>();
   for (const candidate of selected) {
     const sourceFingerprintBefore = await promotionSourceFingerprint(workspaceDir, candidate);
-    const rehydrated = await rehydratePromotionCandidate(workspaceDir, candidate);
+    const rehydrated = await rehydratePromotionCandidate(
+      workspaceDir,
+      candidate,
+      options.onInvalidUtf8,
+    );
     const sourceFingerprintAfter = await promotionSourceFingerprint(workspaceDir, candidate);
     // Integrity is guarded by source-fingerprint stability during rehydration,
     // successful rehydration (the snippet still exists in the live file), the

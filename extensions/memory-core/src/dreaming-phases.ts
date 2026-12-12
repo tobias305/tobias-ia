@@ -27,6 +27,7 @@ import {
 import type {
   DreamingPhasePreparation,
   DreamingPhaseRunParams,
+  DreamingSourceFiles,
   LightDreamingConfig,
   RemDreamingConfig,
 } from "./dreaming-phase-types.js";
@@ -626,6 +627,7 @@ async function collectDailyIngestionBatches(params: {
   nowMs: number;
   ingestionDreamingDay: string;
   state: DailyIngestionState;
+  sourceFiles?: DreamingSourceFiles;
 }): Promise<DailyIngestionCollectionResult> {
   const provenanceByPath = await readDailyFileProvenance(params.workspaceDir);
   const memoryDir = path.join(params.workspaceDir, "memory");
@@ -686,12 +688,14 @@ async function collectDailyIngestionBatches(params: {
     }
     changed = true;
 
-    const raw = await readWorkspaceText(params.workspaceDir, filePath).catch((err: unknown) => {
-      if (extractErrorCode(err) === "ENOENT") {
-        return "";
-      }
-      throw err;
-    });
+    const raw = params.sourceFiles
+      ? await params.sourceFiles.readText(filePath)
+      : await readWorkspaceText(params.workspaceDir, filePath).catch((err: unknown) => {
+          if (extractErrorCode(err) === "ENOENT") {
+            return "";
+          }
+          throw err;
+        });
     if (!raw) {
       continue;
     }
@@ -1010,6 +1014,7 @@ export async function ingestDreamingPhaseSignals(
       limit: params.config.limit,
       ingestionDreamingDay,
       state,
+      sourceFiles: params.sourceFiles,
     });
     await recordBatches(collected.batches, "daily");
     if (collected.changed) {
@@ -1046,12 +1051,19 @@ async function readDreamingPhaseEntries(
   if (phase === "light") {
     entries = await filterFreshLightDreamingEntries({ workspaceDir, nowMs, entries });
   }
-  return (
-    await filterLiveShortTermRecallEntries({
-      workspaceDir,
-      entries,
-    })
-  ).filter((entry) => !isPromotionOriginBlocked(entry));
+  entries = (await filterLiveShortTermRecallEntries({ workspaceDir, entries })).filter(
+    (entry) => !isPromotionOriginBlocked(entry),
+  );
+  if (params.sourceFiles) {
+    const readable: ShortTermRecallEntry[] = [];
+    for (const entry of entries) {
+      if (!(await params.sourceFiles.hasInvalidUtf8(entry.path))) {
+        readable.push(entry);
+      }
+    }
+    entries = readable;
+  }
+  return entries;
 }
 
 export async function prepareLightDreaming(

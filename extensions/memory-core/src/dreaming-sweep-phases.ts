@@ -1,3 +1,5 @@
+import path from "node:path";
+import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
 import {
   resolveMemoryLightDreamingConfig,
   resolveMemoryRemDreamingConfig,
@@ -7,6 +9,7 @@ import { writeDailyDreamingPhaseBlock } from "./dreaming-markdown.js";
 import type {
   DreamingPhasePreparation,
   DreamingPhaseRunParams,
+  DreamingSourceFiles,
   DreamingSweepParams,
   LightDreamingConfig,
   PreparedDreamNarrative,
@@ -18,12 +21,90 @@ import {
   prepareRemDreaming,
 } from "./dreaming-phases.js";
 import { formatErrorMessage } from "./dreaming-shared.js";
+import { inspectWorkspaceFile, readWorkspaceText } from "./memory-workspace-files.js";
 import { withMemoryWorkspaceLock } from "./memory-workspace-lock.js";
 import { resolveAdmissionPolicy } from "./session-ingestion.js";
+import { resolveShortTermSourcePathCandidates } from "./short-term-promotion-record.js";
 import {
   recordDreamingPhaseSignals,
   recordRemConsideredPhaseSignals,
 } from "./short-term-promotion.js";
+
+export function createDreamingSourceFiles(
+  params: Pick<DreamingSweepParams, "workspaceDir" | "logger">,
+): DreamingSourceFiles {
+  const errors = new Map<string, string>();
+  const checked = new Set<string>();
+  const relative = (sourcePath: string) =>
+    path.relative(params.workspaceDir, sourcePath).replaceAll("\\", "/");
+  const recordInvalidUtf8 = (sourcePath: string, error: string) => {
+    const key = relative(sourcePath);
+    if (!errors.has(key)) {
+      errors.set(key, error);
+      params.logger.warn(`memory-core: dreaming skipped a memory file: ${error}`);
+    }
+  };
+  const readText = async (sourcePath: string): Promise<string | undefined> => {
+    const key = relative(sourcePath);
+    if (errors.has(key)) {
+      return undefined;
+    }
+    try {
+      const text = await readWorkspaceText(params.workspaceDir, sourcePath);
+      checked.add(key);
+      return text;
+    } catch (error) {
+      if (extractErrorCode(error) === "ENOENT") {
+        return undefined;
+      }
+      if (extractErrorCode(error) !== "ERR_INVALID_UTF8") {
+        throw error;
+      }
+      recordInvalidUtf8(sourcePath, formatErrorMessage(error));
+      return undefined;
+    }
+  };
+  return {
+    errors,
+    readText,
+    recordInvalidUtf8,
+    async hasInvalidUtf8(candidatePath) {
+      for (const sourcePath of resolveShortTermSourcePathCandidates(
+        params.workspaceDir,
+        candidatePath,
+      )) {
+        const key = relative(sourcePath);
+        if (errors.has(key)) {
+          return true;
+        }
+        if (checked.has(key)) {
+          return false;
+        }
+        try {
+          if (!(await inspectWorkspaceFile(params.workspaceDir, sourcePath)).isFile()) {
+            continue;
+          }
+          if ((await readText(sourcePath)) !== undefined) {
+            return false;
+          }
+        } catch (error) {
+          const code = extractErrorCode(error);
+          if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR") {
+            continue;
+          }
+          if (code === "EACCES" || code === "EPERM") {
+            return false;
+          }
+          throw error;
+        }
+        if (errors.has(key)) {
+          return true;
+        }
+      }
+      return false;
+    },
+  };
+}
 
 export async function runDreamingSweepPhases(
   params: DreamingSweepParams,
@@ -33,6 +114,8 @@ export async function runDreamingSweepPhases(
     typeof params.nowMs === "number" && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
   const admissionPolicy = resolveAdmissionPolicy(params.pluginConfig);
   const narratives: PreparedDreamNarrative[] = [];
+  const sourceFiles = params.sourceFiles ?? createDreamingSourceFiles(params);
+  const errors = sourceFiles.errors;
   let failed = false;
   async function runPhase<TConfig extends LightDreamingConfig | RemDreamingConfig>(
     phase: "light" | "rem",
@@ -44,7 +127,7 @@ export async function runDreamingSweepPhases(
     }
     let operation = prepare ? "acquiring the workspace lock" : "ingesting signals";
     try {
-      const phaseParams = { ...params, config, nowMs: sweepNowMs, admissionPolicy };
+      const phaseParams = { ...params, sourceFiles, config, nowMs: sweepNowMs, admissionPolicy };
       if (!prepare) {
         await ingestDreamingPhaseSignals(phaseParams);
         return true;
@@ -59,10 +142,20 @@ export async function runDreamingSweepPhases(
         await writeDailyDreamingPhaseBlock({
           ...publication,
           workspaceFileMode: params.workspaceFileMode,
-          bodyLines: prepared.bodyLines,
-          hasContent: prepared.data !== undefined,
+          bodyLines: [
+            ...prepared.bodyLines,
+            ...(errors.size > 0
+              ? [
+                  "",
+                  "### Skipped memory files",
+                  ...[...errors.values()].map((error) => `- ${error}`),
+                ]
+              : []),
+          ],
+          hasContent: prepared.data !== undefined || errors.size > 0,
           timezone: config.timezone,
           storage: config.storage,
+          onInvalidUtf8: sourceFiles.recordInvalidUtf8,
         });
         operation = "recording phase signals";
         if (prepared.consideredKeys?.length) {
