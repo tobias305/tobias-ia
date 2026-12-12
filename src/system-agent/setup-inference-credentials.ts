@@ -131,6 +131,7 @@ export async function saveSetupCredential(
     result: { profiles: [candidate] },
   });
   const retryConfig = projectSetupInferenceConfig({
+    preserveProviderConnection: Boolean(params.connection),
     base: {},
     prepared,
     modelRef: params.modelRef,
@@ -150,6 +151,7 @@ export async function saveSetupCredential(
     delete providerConfig.headers["api-key"];
   }
   candidate.credential.setup = {
+    ...(params.connection ? { connection: params.connection } : {}),
     replacement,
     modelRef: params.modelRef,
     configJson: JSON.stringify(retryConfig),
@@ -200,6 +202,21 @@ async function stagePreparedCandidate(
     return roleError;
   }
   assertUtilitySeparation(ctx, modelTarget);
+  if (params.result.connection && !params.result.defaultModel && !ctx.params.modelRef) {
+    await ctx.beforePersistentEffect("credential");
+    await persistProviderAuthProfilesAfterLogin({
+      profiles: params.result.profiles,
+      config: params.config,
+      agentDir: ctx.agentDir,
+      beforeWrite: () => throwIfSetupInferenceCancelled(ctx.params),
+    });
+    ctx.effects.credentialsSaved = true;
+    return {
+      error:
+        params.result.notes?.join("\n") ||
+        "No usable model was verified. Your current model and connection are unchanged.",
+    };
+  }
   const resolvedModel = resolveSetupModel({
     label: params.provider?.label ?? params.choice?.choiceLabel ?? "Custom provider",
     providerId:
@@ -262,9 +279,33 @@ async function stagePreparedCandidate(
     }
     preparedConfig = installed.cfg;
   }
+  let selectModel = ctx.params.selectModel;
+  if (params.result.connection && ctx.params.prompter && ctx.params.selectModel !== false) {
+    const current = resolveAgentEffectiveModelPrimary(ctx.cfg, ctx.routeAgentId);
+    const otherRole =
+      modelTarget === "utility"
+        ? "Your primary model and connection stay unchanged."
+        : "Separately configured utility models stay unchanged. API utility calls can still be billed separately.";
+    const question = current
+      ? "Keep your current connection or use Claude for this Claw?"
+      : "Verify and use this model?";
+    const useScope =
+      modelTarget === "utility"
+        ? "Switching changes only this Claw’s utility model."
+        : "Switching selects Claude for new chats here. Existing chats keep their connections.";
+    selectModel = await ctx.params.prompter.select({
+      message: `${question}\n\n${params.result.connection.label}\n\nThe small test consumes usage, with no private conversation or agent tools. ${useScope} Claude model failures stop without an API fallback.\n\n${otherRole}`,
+      options: [
+        { value: false, label: "Verify only — keep current model and connection" },
+        { value: true, label: current ? "Verify and switch" : "Verify and use this model" },
+      ],
+      initialValue: !current,
+    });
+  }
   if (profile && params.credentialState === "new") {
     const saved = await saveSetupCredential({
       profile,
+      connection: params.result.connection,
       config: preparedConfig,
       baseConfig: ctx.cfg,
       modelRef,
@@ -286,6 +327,7 @@ async function stagePreparedCandidate(
     preparedConfig = saved.config;
   }
   const config = projectSetupInferenceConfig({
+    preserveProviderConnection: Boolean(params.result.connection),
     base: ctx.cfg,
     prepared: preparedConfig,
     modelRef,
@@ -296,8 +338,18 @@ async function stagePreparedCandidate(
     pluginId,
     agentRuntimeId,
   });
+  if (params.result.connection && selectModel === false) {
+    const agent = config.agents?.entries?.[ctx.routeAgentId];
+    if (agent) {
+      agent.models = ctx.cfg.agents?.entries?.[ctx.routeAgentId]?.models;
+    }
+    if (config.agents?.defaults) {
+      config.agents.defaults.models = ctx.cfg.agents?.defaults?.models;
+    }
+  }
   return {
     modelRef,
+    ...(params.result.connection ? { connection: params.result.connection, selectModel } : {}),
     ...(modelTarget ? { modelTarget } : {}),
     config,
     agentRuntimeId,
@@ -371,7 +423,11 @@ export async function stageSavedAuthCandidate(
     }
     ctx.effects.credentialsSaved = true;
     return await stagePreparedCandidate(ctx, {
-      result: { profiles: [{ profileId, credential }], defaultModel: modelRef },
+      result: {
+        profiles: [{ profileId, credential }],
+        defaultModel: modelRef,
+        ...(saved?.connection ? { connection: saved.connection } : {}),
+      },
       config,
       credentialState: "saved",
       choice,
@@ -608,7 +664,14 @@ export async function stageProviderAuthCandidate(
             config: loaded.config,
             existingProfiles: store
               ? Object.entries(store.profiles)
-                  .filter(([, credential]) => credential.provider === loaded.provider.id)
+                  .filter(
+                    ([, credential]) =>
+                      resolveProviderIdForAuth(credential.provider, {
+                        config: loaded.config,
+                        storedCredential: true,
+                      }) ===
+                      resolveProviderIdForAuth(loaded.provider.id, { config: loaded.config }),
+                  )
                   .map(([profileId, credential]) => ({ profileId, credential }))
               : undefined,
             runtime: params.runtime,
@@ -686,11 +749,16 @@ export async function stageProviderAuthCandidate(
             ],
           };
         }
+        const returned = result.profiles.length === 1 ? result.profiles[0] : undefined;
+        const reuse =
+          result.connection &&
+          returned &&
+          store?.profiles[returned.profileId] === returned.credential;
         return await stagePreparedCandidate(ctx, {
           result,
           config,
           choice,
-          credentialState: "new",
+          credentialState: reuse ? "saved" : "new",
           ...(choice.appGuidedDiscovery ? {} : { provider: loaded.provider }),
           agentRuntimeId,
           pendingPluginInstalls: config.plugins?.installs,

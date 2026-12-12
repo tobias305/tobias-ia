@@ -2,6 +2,7 @@ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import type { ModelDefinitionConfig } from "openclaw/plugin-sdk/provider-model-types";
 import { describe, expect, it, vi } from "vitest";
 import { parseAnthropicModelRef } from "./claude-model-refs.js";
+import anthropicManifest from "./openclaw.plugin.json" with { type: "json" };
 import {
   applyConfigDefaults,
   deprecatedProfileIds,
@@ -66,6 +67,28 @@ describe("anthropic provider policy public artifact", () => {
       );
     },
   );
+
+  it.each([false, true])("retains legacy CLI API-key config routing (ordered: %s)", (ordered) => {
+    const model = "anthropic/claude-sonnet-4-5";
+    const config: OpenClawConfig = {
+      auth: {
+        profiles: { "claude-cli:api": { provider: "claude-cli", mode: "api_key" } },
+        ...(ordered ? { order: { "claude-cli": ["claude-cli:api"] } } : {}),
+      },
+      agents: {
+        defaults: {
+          model: { primary: model, fallbacks: ["anthropic/claude-haiku-4-5"] },
+        },
+        entries: { main: {}, other: {} },
+      },
+    };
+    const selected = applyConfigDefaults({ config, env: {} });
+    for (const ref of [model, "anthropic/claude-haiku-4-5"]) {
+      expect(selected.agents?.defaults?.models?.[ref]?.agentRuntime?.id).toBe("claude-cli");
+    }
+    expect(selected.agents?.defaults?.model).toEqual(config.agents?.defaults?.model);
+    expect(applyConfigDefaults({ config: selected, env: {} })).toEqual(selected);
+  });
 
   it("publishes native Claude profiles retired from generic auth", () => {
     expect(deprecatedProfileIds).toEqual(["anthropic:claude-cli"]);
@@ -230,4 +253,21 @@ it.each([
   };
   expect(resolveProactiveCadenceMs({ config, env: {} })).toBe(cadence);
   expect(applyConfigDefaults({ config, env: {} }).agents?.defaults).not.toHaveProperty("heartbeat");
+});
+
+it("declares the shipped subscription setup and separate advanced token", () => {
+  const subscription = anthropicManifest.providerAuthChoices.find(
+    (choice) => choice.method === "subscription",
+  );
+  expect(subscription).toMatchObject({
+    provider: "anthropic",
+    choiceId: "claude-subscription",
+    appGuidedAuth: "oauth",
+  });
+  expect(subscription).not.toHaveProperty("credentialOnly", true);
+  const token = anthropicManifest.providerAuthChoices.find(
+    (choice) => choice.method === "setup-token",
+  );
+  expect(token).toMatchObject({ credentialOnly: true, appGuidedSecret: true });
+  expect(token).not.toHaveProperty("appGuidedAuth");
 });

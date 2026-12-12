@@ -149,6 +149,15 @@ const WizardResultFields = {
     closedObject({
       modelRef: NonEmptyString,
       modelName: Type.Optional(NonEmptyString),
+      connection: Type.Optional(
+        closedObject({
+          label: NonEmptyString,
+          detail: NonEmptyString,
+          selected: Type.Boolean(),
+          profileId: Type.Optional(NonEmptyString),
+          runtimeId: Type.Optional(NonEmptyString),
+        }),
+      ),
       modelTarget: Type.Optional(Type.Literal("utility")),
       gatewayRestartRequired: Type.Optional(Type.Literal(true)),
     }),

@@ -1,5 +1,6 @@
 import { isAbortError } from "../../infra/abort-signal.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { readProviderAuthFailure } from "../../plugins/provider-auth-failure.js";
 import type { ResolvedCliBackend } from "../cli-backends.js";
 import type { CliOutput } from "../cli-output-contracts.js";
 import { extractCliErrorMessage } from "../cli-output.js";
@@ -8,7 +9,9 @@ import {
   FailoverError,
   isFailoverError,
   resolveFailoverStatus,
+  recordModelFallbackStop,
 } from "../failover-error.js";
+import { ProviderAuthError } from "../model-auth-runtime-shared.js";
 import type { PreparedCliRunContext } from "./types.js";
 
 type CliResumeAttempt = {
@@ -49,7 +52,18 @@ export function resolveCliRunError(error: unknown, context: PreparedCliRunContex
     sessionId: params.sessionId,
     lane: params.lane,
   });
-  return failover ?? error;
+  const authFailure = readProviderAuthFailure(error);
+  const resolved = authFailure
+    ? new ProviderAuthError("missing-provider-auth", params.provider, authFailure.message, {
+        cause: error,
+      })
+    : (failover ?? error);
+  if (context.preparedBackend.stopModelFallback) {
+    const stopped = resolved instanceof Error ? resolved : new Error(formatErrorMessage(resolved));
+    recordModelFallbackStop(stopped);
+    return stopped;
+  }
+  return resolved;
 }
 
 // A refused stream may already have started a native session; the runner decides whether to keep it.

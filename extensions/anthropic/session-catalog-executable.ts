@@ -63,6 +63,7 @@ function resolveExecutableFromDirectory(
     env,
     pathEnv: directory,
     strategy: "direct",
+    useCache: false,
   });
   return resolution && !isBrokenClaudeNpmShim(resolution.executable)
     ? resolution.executable
@@ -105,11 +106,9 @@ function resolveClaudeDesktopExecutable(
 function resolveNativeReplacement(env: NodeJS.ProcessEnv): string | undefined {
   const homeDir = resolveClaudeCatalogHomeDir(env);
   const cacheKey = `${process.platform}\0${homeDir}`;
-  if (cachedNativeReplacement?.key === cacheKey) {
+  if (cachedNativeReplacement?.key === cacheKey && cachedNativeReplacement.executable) {
     return cachedNativeReplacement.executable;
   }
-  // Claude installations are process-stable metadata. Cache the lookup so
-  // catalog requests do not poll the filesystem; installs take effect on restart.
   const executable =
     resolveExecutableFromDirectory(path.join(homeDir, ".local", "bin"), env) ??
     resolveClaudeDesktopExecutable(homeDir, env);
@@ -122,8 +121,11 @@ function resolveNativeReplacement(env: NodeJS.ProcessEnv): string | undefined {
 // a native installer or Claude Desktop binary and retain the user's shell PATH.
 export function resolveClaudeTerminalExecutable(
   env: NodeJS.ProcessEnv = process.env,
-  options: { pathStrategy?: "direct" | "prefer" } = {},
+  options: { pathStrategy?: "direct" | "prefer"; refresh?: boolean } = {},
 ) {
+  if (options.refresh) {
+    cachedNativeReplacement = undefined;
+  }
   const shellResolution = resolveNodeHostExecutable("claude", {
     env,
     pathEnv: env.PATH ?? env.Path ?? "",

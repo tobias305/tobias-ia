@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import type { AuthProfileCredential } from "openclaw/plugin-sdk/provider-auth";
 import { describe, expect, it } from "vitest";
 import { buildAnthropicCliBackend } from "./cli-backend.js";
 import { CLAUDE_CLI_CLEAR_ENV } from "./cli-constants.js";
@@ -28,10 +29,7 @@ const backend = buildAnthropicCliBackend();
 
 type Backend = ReturnType<typeof buildAnthropicCliBackend>;
 type PrepareContext = Parameters<NonNullable<Backend["prepareExecution"]>>[0];
-type Credential =
-  | { type: "oauth"; provider: string; access: string; refresh: string; expires: number }
-  | { type: "token"; provider: string; token: string }
-  | { type: "api_key"; provider: string; key: string };
+type Credential = AuthProfileCredential;
 const oauth = (expires = Date.now() + 60_000): Credential => ({
   type: "oauth",
   provider: "claude-cli",
@@ -132,6 +130,7 @@ describe("Claude CLI adapter equivalence", () => {
     expect(prepared).toEqual({
       env: { CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1", CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" },
       isolatedCompletionEnforced: true,
+      stopModelFallback: true,
     });
   });
 
@@ -472,6 +471,7 @@ describe("normalizeClaudeBackendConfig", () => {
         CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000",
       },
+      stopModelFallback: true,
     });
   });
 
@@ -505,7 +505,9 @@ describe("normalizeClaudeBackendConfig", () => {
   it("runs native Claude login through the CLI transport without forwarding credentials", () => {
     const prepared = prepare(backend, { executionMode: "agent" });
 
-    expect(prepared).toEqual(expect.objectContaining({ execute: expect.any(Function) }));
+    expect(prepared).toEqual(
+      expect.objectContaining({ execute: expect.any(Function), stopModelFallback: true }),
+    );
     expect(prepared).not.toHaveProperty("secretInput");
     expect(prepared).not.toHaveProperty("env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR");
     expect(prepared).not.toHaveProperty("env.CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR");
@@ -522,7 +524,79 @@ describe("normalizeClaudeBackendConfig", () => {
     })) as ClaudePreparedExecutionWithSecret;
 
     expectSecret(prepared, envName, key);
+    expect(prepared).not.toHaveProperty("stopModelFallback");
     expect(prepared.env).not.toHaveProperty("ANTHROPIC_API_KEY");
     await expectSecretDestroyed(prepared);
   });
+});
+
+it("keeps a native account reference out of credential descriptors", async () => {
+  const credential = {
+    type: "api_key" as const,
+    provider: "claude-cli",
+    key: "openclaw:claude-cli-native-auth",
+    email: "chosen@example.test",
+    metadata: {
+      nativeRuntime: "claude-cli",
+      claudeOrgId: "chosen-org",
+      claudeConfigDirectory: "/selected-claude-account",
+    },
+  };
+  const prepared = await prepare(backend, { authCredential: credential });
+  expect(prepared?.env).toMatchObject({ CLAUDE_CONFIG_DIR: "/selected-claude-account" });
+  expect(prepared).not.toHaveProperty("secretInput");
+  expect(prepared?.stopModelFallback).toBe(true);
+  expect(prepared?.beforeExecution).toBeTypeOf("function");
+});
+
+it("refuses an incomplete native reference before using ambient or API credentials", async () => {
+  const prepared = await prepare(backend, {
+    authCredential: {
+      type: "api_key",
+      provider: "claude-cli",
+      key: "openclaw:claude-cli-native-auth",
+    },
+  });
+  expect(prepared?.stopModelFallback).toBe(true);
+  expect(prepared).not.toHaveProperty("secretInput");
+  await expect(prepared?.beforeExecution?.()).rejects.toThrow(
+    "This model request was not sent through an API key.",
+  );
+});
+
+it("refuses Gateway native accounts on a paired node before dispatch", async () => {
+  const prepared = await prepare(backend, {
+    executionHost: "node",
+    authCredential: {
+      type: "api_key",
+      provider: "claude-cli",
+      key: "openclaw:claude-cli-native-auth",
+      email: "chosen@example.test",
+      metadata: {
+        nativeRuntime: "claude-cli",
+        claudeOrgId: "chosen-org",
+        claudeConfigDirectory: "/selected-claude-account",
+      },
+    },
+  });
+  await expect(prepared?.beforeExecution?.()).rejects.toThrow("not the paired node");
+});
+
+it("preserves an unset native directory selector instead of selecting another keychain entry", async () => {
+  const prepared = await prepare(backend, {
+    authCredential: {
+      type: "api_key",
+      provider: "claude-cli",
+      key: "openclaw:claude-cli-native-auth",
+      email: "chosen@example.test",
+      metadata: {
+        nativeRuntime: "claude-cli",
+        claudeOrgId: "chosen-org",
+        claudeConfigDirectory: "/selected-claude-account",
+        claudeConfigSelector: "default",
+      },
+    },
+  });
+  expect(prepared?.env).not.toHaveProperty("CLAUDE_CONFIG_DIR");
+  expect(prepared?.clearEnv).toContain("CLAUDE_CONFIG_DIR");
 });

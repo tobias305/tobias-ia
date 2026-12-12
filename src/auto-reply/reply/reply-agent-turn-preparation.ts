@@ -155,6 +155,9 @@ export async function prepareReplyAgentTurn<TConfigured>(
               preparedModelProfile: selected.preparedModelProfile,
               requestedRouteResolution: selected.requestedRouteResolution,
               hasAutoFallbackProvenance: selected.hasAutoFallbackProvenance,
+              retainedDefaultModel: selected.retainedDefaultModel
+                ? { ...selected.retainedDefaultModel }
+                : undefined,
               autoFallbackPrimaryProbe: selected.autoFallbackPrimaryProbe
                 ? { ...selected.autoFallbackPrimaryProbe }
                 : undefined,

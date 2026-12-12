@@ -30,6 +30,7 @@ import {
   isActiveUnusableWindow,
   readAuthProfileUsageStats,
 } from "../../agents/auth-profiles/usage-state.js";
+import { isNonSecretApiKeyMarker } from "../../agents/model-auth-markers.js";
 import { resolveProviderIdForAuth } from "../../agents/provider-auth-aliases.js";
 import { resolveProviderDisplayName } from "../../agents/provider-display-name.js";
 import { signInNeedsApiKeyForVoice } from "../../agents/voice-sign-in-policy.js";
@@ -369,7 +370,12 @@ export const modelsAuthStatusHandlers: GatewayRequestHandlers = {
         selection.profileIds ??
         availableProfiles.filter((profileId) => {
           const credential = store.profiles[profileId];
-          return !apiKeyOnly || (credential?.type === "api_key" && !credential.keyRef);
+          return (
+            !apiKeyOnly ||
+            (credential?.type === "api_key" &&
+              !credential.keyRef &&
+              credential.metadata?.nativeRuntime !== credential.provider)
+          );
         });
       if (
         selection.profileIds &&
@@ -672,6 +678,17 @@ export const modelsAuthStatusHandlers: GatewayRequestHandlers = {
             };
             if (includeProfileIdentity) {
               const credential = store.profiles[prof.profileId];
+              if (
+                credential?.type === "api_key" &&
+                credential.metadata?.nativeRuntime === credential.provider &&
+                typeof credential.key === "string" &&
+                isNonSecretApiKeyMarker(credential.key, { includeEnvVarName: false })
+              ) {
+                profile.externallyManaged = true;
+                profile.nativeAuth = {
+                  kind: credential.metadata.access === "subscription" ? "subscription" : "native",
+                };
+              }
               profile.refreshExpiresAt =
                 credential?.type === "oauth" ? credential.refreshExpiresAt : undefined;
               const planLabel =

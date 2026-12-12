@@ -11,6 +11,107 @@ Anthropic builds the **Claude** model family. OpenClaw supports two auth routes:
 - **API key** - Anthropic API access with usage-based billing
 - **Claude CLI** - reuse an existing Claude Code login through the installed executable on the same host
 
+## Connect a Claude subscription in Models
+
+Choose **Connect → Claude → Use my Claude subscription**. OpenClaw checks Claude
+Code on the Gateway, shows the reported account, and asks you to confirm it.
+Claude handles browser approval and validates any return code; OpenClaw never
+asks for your Claude password. A different account gets a separate Claude Code
+configuration directory instead of replacing the Gateway's existing native login.
+
+If Claude Code is missing, the administrator-admitted connection dialog asks
+before downloading and running Anthropic's official per-user native installer
+on the named Gateway. It does not use sudo, elevate permissions, or bypass
+PowerShell execution policy. Supported installer targets are macOS, Linux/WSL,
+and Windows on x64 or ARM64; Anthropic's OS requirements still apply. Unix
+hosts need Bash and curl or wget; Windows needs PowerShell. Missing OS
+prerequisites, restricted execution policy, download failures, or unwritable
+home directories remain explicit setup errors, not API-key fallback.
+
+The dialog checks the installed executable and continues to sign-in without
+restarting the Gateway. Installing software does not connect an account or
+select a model. Cancelling stops the owned installer, but does not uninstall
+software it already installed. On a remote Gateway all installation happens
+there under its OS user, never on the computer running your browser.
+
+### Installation ownership and platform limits
+
+Anthropic owns the installer, supported OS versions, binary layout, and native
+updates. OpenClaw only adapts its official shell or PowerShell installer to the
+existing consent and process lifecycle. It installs only when the executable is
+missing: it does not take over existing package-managed installations, install
+shells, repair distributions, elevate permissions, or relax execution policy.
+
+- **macOS:** the Gateway service must use the intended OS user's home and have
+  access to that user's native credential storage. Executable discovery does
+  not prove Keychain login is available; OpenClaw does not unlock Keychain.
+- **Windows:** native installation uses PowerShell under the Gateway user and
+  honors its script policy. A service account's installation and credentials
+  are separate from the person using the browser.
+- **WSL:** a Gateway running in WSL uses the Linux installer inside that
+  distribution, not the Windows installation or browser user's credentials.
+- **Containers/read-only hosts:** installation needs a writable Gateway home.
+  Persist that home and OpenClaw state, including native account directories,
+  across container replacement. Read-only deployments must provision the CLI
+  externally; sign-in still needs writable persistent native credential storage.
+
+Choose a model from that account's native menu. **Verify only** tests it without
+changing your current model or connection. **Verify and switch** tests the exact
+account and model, then selects it for new chats on the chosen Claw. The switch
+binds a stop-on-failure policy to that account: a subscription failure stops rather
+than selecting an API fallback. Existing configured fallback lists and API credentials
+remain saved. Existing chats keep their original account reference and native
+configuration directory. Chats using the Gateway’s existing native login or
+environment/config API credentials do not inherit the newly connected account,
+including on later switches. Connecting a different account uses a separate directory.
+
+To restore an expired login used by an older chat, choose its saved account, then
+choose **Sign in again to this account** if Claude Code still reports its identity.
+The renewal action is available even when the saved account appears signed in.
+OpenClaw asks before Claude Code updates that native login because
+existing chats or other Claude Code users on the same OS account may share it.
+The reported account and organization must match the saved reference. Existing
+chats can then retry without changing their model or account selection. Cancelling
+cannot undo a sign-in that Claude Code has already saved.
+
+If setup is cancelled or the Gateway restarts after Claude Code saves a new native
+login but before OpenClaw saves its reference, reopen Connect. Native logins in
+this Claw's account directory appear as **Interrupted Claude sign-in**, with their
+start time. Choose one to check its account. If Claude Code finished authorization,
+confirm the reported account to finish connecting without another browser approval.
+An authorization that Claude Code has not finished must start again;
+the old authorization prompt is not resumed. No model changes until verification
+and explicit selection complete.
+
+OpenClaw stores a non-secret reference to the native configuration directory and
+reported account, not a copy of Claude's tokens. The native runtime refuses an
+account mismatch or non-subscription login before dispatch. Claude Code still
+owns sign-in, refresh, and credential storage. Removing an OpenClaw reference is
+not a provider-side sign-out. Requests using Claude Code's own login keep their
+stop-on-failure policy even after an OpenClaw reference is removed. Explicitly
+forwarded API credentials retain their existing fallback behavior.
+These account references are Gateway-local; paired-node
+execution is refused rather than borrowing the node's native login.
+
+Subscription access is what Claude Code reports, not a guarantee of included
+allowance or an invoice audit. Anthropic may charge third-party usage to paid
+usage credits even when subscription quota remains. OpenClaw does not enable
+paid credits, change caller identity, or retry through an API key to bypass a
+provider refusal. This stop policy applies to the selected model request, not to
+separately configured utility-model calls, which can still use their existing API
+connection and be billed separately. If sign-in succeeds but model listing or verification fails,
+no model is switched; the dialog reports that no usable model was verified.
+
+The official binary and its built-in authentication methods remain unmodified.
+End users must use their own credentials. Hosting Claude Code for others is
+subject to [Anthropic's Commercial Terms and hosting conditions](https://code.claude.com/docs/en/legal-and-compliance),
+including no resale or intermediation of end-user usage. This integration is
+not a statement of Anthropic approval or a promise of subscription billing.
+Anthropic's [plan-usage guidance](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+and [third-party authentication/billing policy](https://support.claude.com/en/articles/13189465-log-in-to-your-claude-account)
+address different conditions; a successful small test does not establish how
+future full conversations will be classified or charged.
+
 ## Choose a model route
 
 The model picker shows each Claude model once per route. API and Claude CLI are

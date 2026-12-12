@@ -65,6 +65,19 @@ export function projectResolvedProfileAuth(params: {
       : credential?.type === "token"
         ? parseSecretRef(credential.tokenRef)
         : null;
+  if (
+    credential?.type === "api_key" &&
+    credential.metadata?.nativeRuntime === credential.provider &&
+    isNonSecretApiKeyMarker(params.apiKey, { includeEnvVarName: false })
+  ) {
+    return {
+      apiKey: params.apiKey,
+      profileId: params.profileId,
+      source: `profile:${params.profileId}`,
+      mode: "oauth",
+      nativeAuth: { runtime: credential.metadata.nativeRuntime, mode: "oauth" },
+    };
+  }
   return {
     apiKey:
       ref && params.enabled

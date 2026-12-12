@@ -414,7 +414,16 @@ it("activates and restores setup credentials off-thread while preserving later n
       ...source,
       setup: { replacement: true, modelRef: "fixture/model", configJson: "{}" },
     };
-    await state.writeAuthProfiles({ version: 1, profiles: { [profileId]: credential } });
+    const previous: AuthProfileCredential = {
+      type: "api_key",
+      provider: "claude-cli",
+      key: "fixture-native-reference",
+      metadata: { claudeConfigDirectory: "/fixture/original-native-home" },
+    };
+    await state.writeAuthProfiles({
+      version: 1,
+      profiles: { [profileId]: credential, "claude-cli:previous": previous },
+    });
     const agentDir = resolvePersistedAuthProfileOwnerAgentDir({
       agentDir: state.agentDir(),
       profileId,
@@ -435,6 +444,11 @@ it("activates and restores setup credentials off-thread while preserving later n
     }
     const persisted = captureAuthProfileStorePersistenceSnapshot(agentDir).credentialsRaw;
     expect(persisted).not.toHaveProperty(["profiles", profileId, "setup"]);
+    expect(
+      (await loadAuthProfileStoreWithoutExternalProfilesAsync(state.agentDir())).profiles[
+        "claude-cli:previous"
+      ],
+    ).toEqual(previous);
     expect(persisted).not.toHaveProperty(["profiles", profileId, "key"]);
     const revision = getRuntimeAuthProfileStoreCredentialsRevision();
     setRuntimeAuthProfileStoreSnapshot(
@@ -456,6 +470,7 @@ it("activates and restores setup credentials off-thread while preserving later n
     await receipt.rollback();
     const restored = await loadAuthProfileStoreWithoutExternalProfilesAsync(state.agentDir());
     expect(restored.profiles[profileId]).toMatchObject(credential);
+    expect(restored.profiles["claude-cli:previous"]).toEqual(previous);
     expect(restored.profiles.neighbor).toEqual({
       type: "api_key",
       provider: "neighbor",

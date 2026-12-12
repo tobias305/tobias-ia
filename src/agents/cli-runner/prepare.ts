@@ -1188,6 +1188,7 @@ async function prepareCliRunContextWithinReadFence(
       thinkingLevel: providerThinkingLevel,
       authProfileId: effectiveAuthProfileId,
       executionMode,
+      executionHost: nodeClaudePlacement ? "node" : "gateway",
       toolAvailability: params.cliToolAvailability,
       env: preparedBackend.env,
       // Bundled owners may project this through a native per-process system-prompt
@@ -1321,6 +1322,7 @@ async function prepareCliRunContextWithinReadFence(
     const { liveSession: _liveSession, ...processPerTurnBackend } = preparedBackend.backend;
     const preparedBackendFinal = {
       ...preparedBackend,
+      ...(preparedExecution?.stopModelFallback ? { stopModelFallback: true as const } : {}),
       ...(backendAuthPolicy &&
       effectiveAuthProfileId &&
       savedAuthProfileIds.has(effectiveAuthProfileId)

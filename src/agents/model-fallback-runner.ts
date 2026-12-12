@@ -148,6 +148,21 @@ async function runWithModelFallbackInternal<T>(
   if (operatorModelPolicy && candidates.length === 0) {
     assertOperatorModelAllowed(operatorAuthority, undefined);
   }
+  const selectedProfileId =
+    params.userLockedAuthProfileId?.trim() ||
+    params.resolveConfiguredAuthProfileId?.(params.provider, params.model);
+  if (selectedProfileId) {
+    const runtime = await modelFallbackAuthRuntimeLoader.load();
+    const store = await runtime.loadAuthProfileStoreForRuntimeAsync(params.agentDir, {
+      readOnly: true,
+      profileId: selectedProfileId,
+      externalCli: { mode: "none" },
+    });
+    const credential = store.profiles[selectedProfileId];
+    if (credential?.type === "api_key" && credential.metadata?.modelFallback === "stop") {
+      candidates = candidates.filter((candidate) => candidate.routeOrigin === "requested");
+    }
+  }
   const stickyFallback = takeStickyRateLimitFallback(params, candidates);
   candidates = stickyFallback?.candidates ?? candidates;
   await params.prepareCandidateChain?.(candidates);

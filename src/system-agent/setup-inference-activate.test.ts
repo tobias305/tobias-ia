@@ -15,11 +15,15 @@ import * as cliCredentials from "../agents/cli-credentials.js";
 import { fingerprintResolvedProviderAuth } from "../agents/execution-auth-binding.js";
 import * as modelAuth from "../agents/model-auth.js";
 import { resolveModelRuntimePolicy } from "../agents/model-runtime-policy.js";
+import { resolveEffectiveModelFallbacks } from "../agents/model-selection-config.js";
 import { buildAllowedModelSet } from "../agents/model-selection.js";
 import { ensureOnboardingAgent } from "../commands/onboard-agent.js";
 import { hasResolvedRosterBeforeMigrations } from "../config/agent-roster-provenance.js";
 import { clearConfigCache, readConfigFileSnapshot as readSnapshot } from "../config/config.js";
 import { resolveAgentModelPrimaryValue as primaryModel } from "../config/model-input.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+import { patchSessionEntryCore } from "../config/sessions/session-accessor.js";
+import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import { validateConfigObjectRaw } from "../config/validation-core.js";
 import { mergePluginDeclaredSurfaces } from "../plugins/capability-summary.js";
 import { computeDeclaredSurfaceHash } from "../plugins/declared-surface-hash.js";
@@ -1018,3 +1022,106 @@ describe("saved provider replacement", () => {
     expect(snapshot.sourceConfig.models?.providers?.openai?.models).toEqual(replacement.models);
   });
 });
+
+it.each([
+  { selected: false, agentId: "main", modelTarget: undefined, selectModel: undefined },
+  { selected: true, agentId: "main", modelTarget: undefined, selectModel: undefined },
+  { selected: false, agentId: undefined, modelTarget: undefined, selectModel: undefined },
+  { selected: true, agentId: undefined, modelTarget: undefined, selectModel: undefined },
+  { selected: true, agentId: "main", modelTarget: "utility" as const, selectModel: undefined },
+  { selected: true, agentId: "main", modelTarget: undefined, selectModel: false },
+  { selected: true, agentId: "main", modelTarget: "utility" as const, selectModel: false },
+])(
+  "preserves the current route unless a verified connection is explicitly selected ($selected, $agentId, selectModel=$selectModel)",
+  async ({ selected, agentId, modelTarget, selectModel }) => {
+    const expectedSelected = selectModel === false ? false : selected;
+    const setup = await fixture({ primaryModel: modelRef, modelTarget });
+    setup.config.agents!.defaults!.modelPolicy = { allow: [modelRef] };
+    const sessionScope = {
+      agentId: "main",
+      storePath: resolveSessionStorePathCore(undefined, { agentId: "main" }),
+      sessionKey: "agent:main:dashboard:existing-api-chat",
+    };
+    const entry = {
+      sessionId: "existing-api-chat",
+      updatedAt: 100,
+      modelOverrideSource: "default" as const,
+    };
+    const seededSession = await patchSessionEntryCore(sessionScope, () => entry, {
+      fallbackEntry: entry,
+      skipMaintenance: true,
+    });
+    await writeConfig(setup, setup.config);
+    setup.login.mockImplementationOnce(async () => ({
+      profiles: [{ profileId: "openai:fixture", credential }],
+      defaultModel: modelRef,
+      agentRuntimeId: "openclaw",
+      connection: {
+        label: "chosen@example.test",
+        detail: "Reported access",
+        fallbackPolicy: "stop" as const,
+      },
+    }));
+    vi.mocked(setup.prompter.select).mockResolvedValue(selected);
+    const result = await setup.activate("provider-auth", undefined, {
+      agentId,
+      modelTarget,
+      selectModel,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      connection: { selected: expectedSelected, label: "chosen@example.test" },
+    });
+    if (selectModel === false) {
+      expect(setup.prompter.select).not.toHaveBeenCalled();
+    } else {
+      expect(setup.prompter.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringContaining(
+            modelTarget === "utility"
+              ? "Your primary model and connection stay unchanged."
+              : "API utility calls can still be billed separately.",
+          ),
+        }),
+      );
+    }
+    const after = (await readSnapshot()).sourceConfig;
+    if (expectedSelected) {
+      const target = after.agents?.entries?.main;
+      if (modelTarget !== "utility") {
+        expect(target?.model).toMatchObject({ fallbacks: ["stable/fallback"] });
+      }
+      if (modelTarget === "utility") {
+        expect(target?.model).toEqual(setup.config.agents?.entries?.main?.model);
+      }
+    } else {
+      expect(after.agents).toEqual(setup.config.agents);
+    }
+    const preserved = await readSessionEntryReadOnlyInWorker(sessionScope);
+    expect(preserved).toMatchObject({ updatedAt: seededSession?.updatedAt });
+    if (expectedSelected && modelTarget !== "utility") {
+      expect(preserved).toMatchObject({
+        providerOverride: "openai",
+        modelOverride: "gpt-5.4-mini",
+        modelOverrideSource: "auto",
+        agentRuntimeOverride: "openclaw",
+      });
+      expect(
+        resolveEffectiveModelFallbacks({
+          cfg: after,
+          agentId: "main",
+          hasSessionModelOverride: true,
+          modelOverrideSource: "auto",
+          hasAutoFallbackProvenance: true,
+          selectedModel: { provider: "openai", model: "gpt-5.4-mini" },
+        }),
+      ).toEqual(["stable/fallback"]);
+    } else {
+      expect(preserved?.modelOverrideSource).toBe("default");
+      expect(preserved?.modelOverride).toBeUndefined();
+    }
+    expect(after.models).toEqual(setup.config.models);
+    expect(after.auth).toEqual(setup.config.auth);
+    expect(after.agents?.defaults).toEqual(setup.config.agents?.defaults);
+  },
+);

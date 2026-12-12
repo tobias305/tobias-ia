@@ -10,6 +10,7 @@ import {
   resolveWindowsSpawnProgram,
 } from "openclaw/plugin-sdk/windows-spawn";
 import { CLAUDE_CLI_CLEAR_ENV } from "./cli-constants.js";
+import { resolveClaudeTerminalExecutable } from "./session-catalog-executable.js";
 
 const CLAUDE_CLI_AUTH_TIMEOUT_MS = 10_000;
 
@@ -56,7 +57,10 @@ export async function probeClaudeCliAuthStatus(params?: {
   }
   try {
     const program = resolveWindowsSpawnProgram({
-      command: params?.command ?? "claude",
+      command:
+        params?.command ??
+        resolveClaudeTerminalExecutable(env, { pathStrategy: "direct" })?.executable ??
+        "claude",
       env,
       packageName: "@anthropic-ai/claude-code",
     });
@@ -93,16 +97,23 @@ export async function probeClaudeCliAuthStatus(params?: {
     const authMethod = CLAUDE_CLI_AUTH_METHODS.find((method) => method === parsed.authMethod);
     const subscriptionType =
       authMethod === "claude.ai"
-        ? ["pro", "max", "team", "enterprise"].find((plan) => plan === parsed.subscriptionType)
+        ? ["pro", "max", "ultra", "team", "enterprise"].find(
+            (plan) => plan === parsed.subscriptionType,
+          )
         : undefined;
     const email = authMethod === "claude.ai" ? normalizeOptionalString(parsed.email) : undefined;
     const configDirectory = normalizeOptionalString(parsed.configDirectory);
+    const orgId = authMethod === "claude.ai" ? normalizeOptionalString(parsed.orgId) : undefined;
+    const orgName =
+      authMethod === "claude.ai" ? normalizeOptionalString(parsed.orgName) : undefined;
     return {
       status: "available" as const,
       ...(authMethod ? { authMethod } : {}),
       ...(subscriptionType ? { subscriptionType } : {}),
       ...(email && email.length <= 320 && !/[\r\n]/u.test(email) ? { email } : {}),
       ...(configDirectory && path.isAbsolute(configDirectory) ? { configDirectory } : {}),
+      ...(orgId && orgId.length <= 256 && !/[\r\n]/u.test(orgId) ? { orgId } : {}),
+      ...(orgName && orgName.length <= 256 && !/[\r\n]/u.test(orgName) ? { orgName } : {}),
     };
   } catch (error) {
     params?.signal?.throwIfAborted();

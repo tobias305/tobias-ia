@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { FailoverError } from "../failover-error.js";
-import { createCliExitFailoverError } from "./exit-error.js";
+import {
+  ProviderAuthFailure,
+  readProviderAuthFailure,
+} from "../../plugins/provider-auth-failure.js";
+import { buildPreparedCliRunContext } from "../cli-runner.test-helpers.js";
+import { FailoverError, hasModelFallbackStop } from "../failover-error.js";
+import { isProviderAuthError } from "../model-auth-runtime-shared.js";
+import { createCliExitFailoverError, resolveCliRunError } from "./exit-error.js";
 
 const context: Pick<FailoverError, "provider" | "model" | "sessionId" | "lane"> = {
   provider: "anthropic",
@@ -89,4 +95,29 @@ describe("createCliExitFailoverError Claude Code login", () => {
     expect(error.reason).toBe("auth");
     expect(error.status).toBe(401);
   });
+});
+
+it.each(["auth", "billing", "rate_limit", "unknown"] as const)(
+  "stops fallback for an opted-in native connection after %s failure",
+  (reason) => {
+    const prepared = buildPreparedCliRunContext({ provider: "claude-cli" });
+    const ordinary = resolveCliRunError(new FailoverError("fixture failure", { reason }), prepared);
+    expect(hasModelFallbackStop(ordinary)).toBe(false);
+    prepared.preparedBackend.stopModelFallback = true;
+    const message = "Third-party apps now draw from your extra usage, not your plan limits.";
+    const stopped = resolveCliRunError(new FailoverError(message, { reason }), prepared);
+    expect(hasModelFallbackStop(stopped)).toBe(true);
+    expect(stopped).toMatchObject({ message });
+  },
+);
+
+it("attributes a native sign-in failure for the settled Open Models recovery action", () => {
+  const prepared = buildPreparedCliRunContext({ provider: "claude-cli" });
+  prepared.preparedBackend.stopModelFallback = true;
+  const failure = new ProviderAuthFailure("refresh_rejected");
+  const error = resolveCliRunError(failure, prepared);
+  expect(isProviderAuthError(error)).toBe(true);
+  expect(error).toMatchObject({ provider: "claude-cli", cause: failure });
+  expect(readProviderAuthFailure(error)).toBe(failure);
+  expect(hasModelFallbackStop(error)).toBe(true);
 });

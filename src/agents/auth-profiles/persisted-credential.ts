@@ -43,7 +43,21 @@ function normalizeSavedSetupCredential(value: unknown): SavedSetupCredential | u
   const authChoice = readNonBlankString(value.authChoice);
   const pluginId = readNonBlankString(value.pluginId);
   const agentRuntimeId = readNonBlankString(value.agentRuntimeId);
+  const connection = isRecord(value.connection) ? value.connection : undefined;
+  const label = readNonBlankString(connection?.label);
+  const detail = readNonBlankString(connection?.detail);
+  const modelName = readNonBlankString(connection?.modelName);
   return {
+    ...(label && detail && connection?.fallbackPolicy === "stop"
+      ? {
+          connection: {
+            label,
+            detail,
+            fallbackPolicy: "stop" as const,
+            ...(modelName ? { modelName } : {}),
+          },
+        }
+      : {}),
     replacement: value.replacement,
     modelRef,
     configJson,

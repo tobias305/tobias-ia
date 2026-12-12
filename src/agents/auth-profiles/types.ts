@@ -70,6 +70,12 @@ export type OAuthCredential = OAuthCredentialMetadata &
   };
 
 export type SavedSetupCredential = {
+  connection?: {
+    label: string;
+    detail: string;
+    fallbackPolicy: "stop";
+    modelName?: string;
+  };
   apiKeyHeader?: true;
   agentRuntimeId?: string;
   replacement: boolean;

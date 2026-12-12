@@ -39,6 +39,36 @@ with the accepted harness IDs. Models stages those permissions on that
 agent in the same verified config commit as the runtime routing and plugin enable.
 Do not write a separate permission store or infer consent from successful login.
 
+A provider auth result can return `connection: { label, detail, fallbackPolicy:
+"stop", modelName? }` for an account-confirmed, explicitly selected connection.
+The setup owner asks whether to test only or switch, preserves the existing route
+for test-only completion, and reports the verified selection in its existing
+wizard receipt. A switch retains configured fallback lists; the selected native
+reference enforces the stop policy before another model can be dispatched. Pending setup credentials retain the connection description for
+retry. Without a model, the credentials can be saved but verification does not
+succeed.
+
+Native credential references use the provider's declared non-secret marker and
+API-key profile metadata `nativeRuntime` equal to the reference's provider ID.
+They are excluded from automatic credential rotation unless explicitly selected
+or included in an explicit auth order, and cannot authorize HTTP requests. The
+owning runtime validates its native account before dispatch; it never sends the
+marker as a provider credential. The reference stores `modelFallback: "stop"` in its metadata so the fallback
+owner applies it before CLI preparation, cooldown or sticky routing. A CLI backend returns
+`stopModelFallback: true` from `prepareExecution` for these connections. The CLI
+error owner marks validation, provider and runtime failures terminal, including
+runs that supply their own fallback candidates. Do not use these references for actual API keys
+or copy native token material into OpenClaw.
+
+Claude subscription sign-in returns a fresh native reference. Connecting a
+different account uses a separate Claude configuration directory. Restoring an
+explicitly chosen saved account instead requires consent before Claude Code
+updates its existing native login; the reported account and organization must
+still match. Existing references and chat selections remain unchanged and can
+retry against the restored login. Cancelling does not undo native credentials
+already saved by Claude Code. Verify-only saves and tests the fresh reference
+without selecting it. Switching requires explicit consent after verification.
+
 `ProviderAuthContext.nodes` lets a sign-in method reach paired nodes, for example
 to finish a loopback redirect on the device that runs the browser. It offers
 `list` and `invoke` with the same shapes as `api.runtime.nodes`, except that
