@@ -1,4 +1,6 @@
 import { estimateBase64DecodedBytes, isValidBase64 } from "@openclaw/media-core/base64";
+import { MAX_DOCUMENT_BYTES, mediaKindFromMime } from "@openclaw/media-core/constants";
+import type { SessionsRewindResult } from "../../api/types.ts";
 import { base64ToBytes } from "../../lib/bytes-base64.ts";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
 import {
@@ -160,30 +162,42 @@ export function generateAttachmentId(): string {
   return `att-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+const RESTORED_MEDIA_MAX_BYTES = 5 * 1024 * 1024;
 const RESTORED_ATTACHMENT_MIME = /^[\w.+-]+\/[\w.+-]+(?:;[^,\r\n]*)?$/u;
-const RESTORED_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024;
-const RESTORED_ATTACHMENT_MAX_BASE64_CHARS = Math.ceil(RESTORED_ATTACHMENT_MAX_BYTES / 3) * 4;
 
-export function replaceChatAttachmentsFromEditor(
-  current: readonly ChatAttachment[],
-  restored: readonly { mimeType: string; data: string; fileName?: string }[] = [],
-): ChatAttachment[] {
+export function restoreChatEditorDraft(
+  { editorText = "", editorAttachments = [], editorAttachmentsIncomplete }: SessionsRewindResult,
+  current?: readonly ChatAttachment[],
+) {
   releaseChatAttachmentPayloads(current);
-  return restored.flatMap(({ mimeType, data, fileName }) =>
-    RESTORED_ATTACHMENT_MIME.test(mimeType) &&
-    data.length <= RESTORED_ATTACHMENT_MAX_BASE64_CHARS &&
-    isValidBase64(data) &&
-    estimateBase64DecodedBytes(data) <= RESTORED_ATTACHMENT_MAX_BYTES
-      ? [
-          {
-            id: generateAttachmentId(),
-            mimeType,
-            ...(fileName ? { fileName } : {}),
-            dataUrl: `data:${mimeType};base64,${data}`,
-          },
-        ]
-      : [],
-  );
+  const attachments = editorAttachments.flatMap(({ mimeType, data, fileName }) => {
+    const bytes = estimateBase64DecodedBytes(data);
+    const limit =
+      mediaKindFromMime(mimeType) === "document" ? MAX_DOCUMENT_BYTES : RESTORED_MEDIA_MAX_BYTES;
+    if (
+      !RESTORED_ATTACHMENT_MIME.test(mimeType) ||
+      data.length > Math.ceil(limit / 3) * 4 ||
+      bytes > limit ||
+      !isValidBase64(data)
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: generateAttachmentId(),
+        mimeType,
+        ...(fileName ? { fileName } : {}),
+        dataUrl: `data:${mimeType};base64,${data}`,
+      },
+    ];
+  });
+  return {
+    draft: editorText,
+    attachments,
+    ...(editorAttachmentsIncomplete || attachments.length < editorAttachments.length
+      ? { editorAttachmentsIncomplete: true }
+      : {}),
+  };
 }
 
 export function discardChatAttachmentDataUrls(attachments: readonly ChatAttachment[] = []): void {
