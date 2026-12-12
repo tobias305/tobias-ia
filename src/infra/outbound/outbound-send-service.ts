@@ -4,12 +4,16 @@ import {
   type EmbeddedMessageDeliveryFact,
 } from "../../agents/embedded-agent-message-delivery.js";
 import type { AgentToolResult } from "../../agents/runtime/index.js";
+import { jsonResult } from "../../agents/tools/common.js";
 import { copyReplyPayloadMetadata, type ReplyPayload } from "../../auto-reply/reply-payload.js";
 import type { ChatType } from "../../channels/chat-type.js";
 import type { OutboundReplyFacts } from "../../channels/message/types.js";
 import { normalizeConversationReadInvocationOrigin } from "../../channels/plugins/conversation-read-origin.js";
 import { dispatchChannelMessageAction } from "../../channels/plugins/message-action-dispatch.js";
-import type { ChannelOutboundAdapter } from "../../channels/plugins/types.public.js";
+import type {
+  ChannelMessageActionAdapter,
+  ChannelOutboundAdapter,
+} from "../../channels/plugins/types.public.js";
 import { isChannelPartialDeliveryError } from "../../channels/turn/partial-delivery-error.js";
 import { stampAgentControls } from "../../interactive/agent-control.js";
 import {
@@ -39,6 +43,13 @@ import type { MessagePollResult, MessageSendResult } from "./message.js";
 import { sendMessage, sendPoll } from "./message.js";
 import type { OutboundSessionRoute } from "./outbound-session.js";
 import { buildOutboundSessionContext } from "./session-context.js";
+import {
+  SILENT_REPLY_SEND_REFUSAL,
+  armSilentReplyRefusal,
+  isSilentReplyOnlyDirectSend,
+  runOutsideSilentReplyRefusal,
+  runSilentReplyRefusingSend,
+} from "./silent-reply-send-refusal.js";
 
 const log = createSubsystemLogger("outbound/send-service");
 
@@ -152,7 +163,7 @@ async function tryHandleWithPluginAction(params: {
   };
 }
 
-export async function executeSendAction(params: SendActionParams): Promise<{
+type SendActionResult = {
   handledBy: "plugin" | "core";
   payload: unknown;
   /** Exact text handed to the direct transport after core normalization and hooks. */
@@ -161,7 +172,35 @@ export async function executeSendAction(params: SendActionParams): Promise<{
   deliveredPayloads?: ReplyPayload[];
   toolResult?: AgentToolResult<unknown>;
   sendResult?: MessageSendResult;
-}> {
+};
+
+const silentReplySendRefusal = (): SendActionResult => ({
+  handledBy: "core",
+  payload: SILENT_REPLY_SEND_REFUSAL,
+  toolResult: jsonResult(SILENT_REPLY_SEND_REFUSAL),
+});
+
+/** Mirrors dispatchChannelMessageAction: the plugin's handler, not core, takes this send. */
+function pluginHandlesSend(actions: ChannelMessageActionAdapter | undefined): boolean {
+  return Boolean(actions?.handleAction) && actions?.supportsAction?.({ action: "send" }) !== false;
+}
+
+export async function executeSendAction(params: SendActionParams): Promise<SendActionResult> {
+  if (params.ctx.input.actionOrigin !== "message-tool") {
+    // Another caller's send keeps its content, even when it starts inside a message-tool send.
+    return await runOutsideSilentReplyRefusal(() => deliverSendAction(params));
+  }
+  // Core delivery refuses a payload the selected channel prepared down to the bare token.
+  const { value: send, refused } = await runSilentReplyRefusingSend(() =>
+    deliverSendAction(params),
+  );
+  if (!refused || projectPluginMessageDeliveryFact(send.payload)?.status !== "suppressed") {
+    return send;
+  }
+  return silentReplySendRefusal();
+}
+
+async function deliverSendAction(params: SendActionParams): Promise<SendActionResult> {
   throwIfAborted(params.ctx.abortSignal);
   const defaultPayload: ReplyPayload = params.payload ?? {
     text: params.message,
@@ -227,9 +266,37 @@ export async function executeSendAction(params: SendActionParams): Promise<{
             ...params.ctx,
             params: { ...params.ctx.params, message: pluginMessage },
           };
+    // Without prepareSendPayload, the plugin's own handler posts a send it takes, and core
+    // delivery never prepares it, so the parts core built for that handler decide here.
+    // (Telegram declares prepareSendPayload and declines plain text, but its handler still
+    // sends through core delivery, where the prepared-payload refusal applies.)
+    const handlerPostsSend =
+      params.ctx.input.actionOrigin === "message-tool" &&
+      !params.ctx.dryRun &&
+      !prepareSendPayload &&
+      pluginHandlesSend(channelPlugin.actions);
+    if (
+      handlerPostsSend &&
+      (await isSilentReplyOnlyDirectSend({
+        args: pluginCtx.params,
+        payload: { ...defaultPayload, text: pluginMessage },
+        buffer: params.buffer,
+      }))
+    ) {
+      return silentReplySendRefusal();
+    }
+    // One decision per send: a handler that posts itself, and anything it starts, runs outside
+    // the core refusal; any other handler's core delivery decides.
+    if (!handlerPostsSend) {
+      armSilentReplyRefusal();
+    }
+    const runPluginSend = <T>(run: () => Promise<T>) =>
+      handlerPostsSend
+        ? runOutsideSilentReplyRefusal(() => runPluginActionHistoryScope(producerSession, run))
+        : runPluginActionHistoryScope(producerSession, run);
     let pluginHandled: PluginHandledResult | null;
     try {
-      pluginHandled = await runPluginActionHistoryScope(producerSession, () =>
+      pluginHandled = await runPluginSend(() =>
         tryHandleWithPluginAction({
           ctx: pluginCtx,
           action: "send",
@@ -303,6 +370,7 @@ export async function executeSendAction(params: SendActionParams): Promise<{
       ? materializeMessagePresentationFallback({ payload: corePayload, text: params.message })
       : params.message;
   const deliveredPayloads: NormalizedOutboundPayload[] = [];
+  armSilentReplyRefusal();
   const result = await sendMessage({
     cfg: params.ctx.cfg,
     to: params.to,
