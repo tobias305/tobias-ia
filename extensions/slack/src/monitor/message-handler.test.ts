@@ -535,6 +535,55 @@ describe("createSlackMessageHandler", () => {
     expect(enqueueMock).toHaveBeenCalledOnce();
   });
 
+  it("replaces the whole pasted table in a queued DM and keeps forwarded context", async () => {
+    const { resolveSlackMessageContent } = await import("./message-handler/prepare-content.js");
+    const actions = await import("../actions.js");
+    const table = (text: string) => ({
+      blocks: [{ type: "table", rows: [[{ type: "raw_text", text }]] }],
+    });
+    const message = makeMessage("51.001", "Check", {
+      channel: "D111",
+      attachments: [table("old"), { is_share: true, author_name: "Ada", text: "Keep this" }],
+    });
+    const ctx = createContext();
+    const content = await resolveSlackMessageContent({
+      message,
+      isThreadReply: false,
+      threadStarter: null,
+      isBotMessage: false,
+      botToken: "unused",
+      mediaMaxBytes: 1024,
+    });
+    const prepared = {
+      ctx,
+      message,
+      isDirectMessage: true,
+      renderedPrimaryText: content?.renderedPrimaryText,
+      ctxPayload: {
+        agentText: content?.rawBody,
+        rawText: content?.rawBody,
+        ChannelContext: { chat: { commandSourceText: content?.commandSourceText } },
+      },
+    };
+    prepareMock.mockResolvedValueOnce(prepared);
+    const upstream = { ...lifecycle(), onSettled: vi.fn() };
+    await testHandler({ ctx })(message, { turnAdoptionLifecycle: upstream });
+    await runOnFlush();
+    const queuedLifecycle = dispatchMock.mock.calls[0]![0].turnAdoptionLifecycle!;
+    queuedLifecycle.onDeferred?.();
+    vi.spyOn(actions, "readSlackMessages").mockResolvedValueOnce({
+      messages: [
+        { ts: message.ts, user: message.user, text: "Check", attachments: [table("new")] },
+      ],
+      hasMore: false,
+    });
+    const updated = await queuedLifecycle.queuedMessage?.read(new AbortController().signal);
+    await queuedLifecycle.onSettled?.();
+    expect(updated).toBe("Check\nnew\n[Forwarded message from Ada]\nKeep this");
+    expect(ctx.queuedMessages?.size).toBe(0);
+    expect(upstream.onSettled).toHaveBeenCalledOnce();
+  });
+
   it("flushes buffered text before a table-bearing message", async () => {
     const handler = testHandler({ cfg: debouncedConfig });
 

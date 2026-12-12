@@ -309,6 +309,59 @@ describe("followup queue durable input consumption", () => {
     expectWrites(first, second);
   });
 
+  it("keeps the queued edit across lookup and staging retries", async ({ signal }) => {
+    const { createFollowupRunner } = await import("./followup-runner.js");
+    const recorder = createUserTurnTranscriptRecorder({
+      input: { text: "BLUE", idempotencyKey: "edit:user" },
+      target: { ...scope(), sessionEntry: undefined, config },
+      updateMode: "none",
+    });
+    recorders.push(recorder);
+    const stage = vi.spyOn(recorder, "stageApproved").mockRejectedValueOnce(new Error("busy"));
+    const read = vi.fn(async () => "GREEN BLUE");
+    const run = createQueueTestRun(
+      {
+        prompt: "BLUE",
+        transcriptPrompt: "BLUE",
+        messageId: "edit",
+        userTurnTranscriptRecorder: recorder,
+        turnAdoptionLifecycle: {
+          admission: "exclusive",
+          onAdopted: () => {},
+          queuedMessage: { original: "BLUE", read },
+        },
+      },
+      { agentId: "main", sessionKey, sessionId, config },
+    );
+    read.mockImplementationOnce(async () => {
+      run.controllerInput!.claim!.operation!.fail("run_failed", new Error("lost admission"));
+      return "DISCARDED";
+    });
+    vi.mocked(executeAgentTurn).mockImplementation(async ({ followupRun }) => {
+      const message = await followupRun.userTurnTranscriptRecorder?.resolveMessage();
+      assert(message);
+      await appendTranscriptMessage(scope(), { message });
+      return { runId: "edited", outcome: { kind: "rejected", payload: { text: "done" } } };
+    });
+    enqueue(run);
+    scheduleFollowupDrain(
+      sessionKey,
+      createFollowupRunner({
+        storePath: fixture.storePath(),
+        sessionKey,
+        typingMode: "never",
+        defaultModel: "gpt-test",
+      }),
+    );
+    await withinTest(run.controllerInput!.settlement.promise, signal);
+    expect(stage).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(executeAgentTurn).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ commandBody: "GREEN BLUE", transcriptCommandBody: "GREEN BLUE" }),
+    );
+    expect(await loadMessages()).toMatchObject([{ message: { content: "GREEN BLUE" } }]);
+  });
+
   it("keeps unstaged input out of an already-approved collect group", async () => {
     const staged = await createStagedRun("staged");
     const unstaged: FollowupRun = {
