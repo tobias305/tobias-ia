@@ -29,6 +29,7 @@ import { resolveAgentDir } from "../../agent-scope.js";
 import { waitForInFlightExec } from "../../bash-process-control.js";
 import { captureAgentPluginRuntimeRefresh } from "../../plugin-runtime-refresh.js";
 import { recordAgentCleanupFailure, runOwnedAgentCleanup } from "../../run-cleanup-timeout.js";
+import { resolveSpawnWorkspacePolicy } from "../../spawn-requester-policy.js";
 import { withRuntimeToolSchemaQuarantine } from "../../tool-schema-quarantine.js";
 import {
   clearToolSearchCatalog,
@@ -414,6 +415,9 @@ async function runEmbeddedAttemptOwned(
           setup,
           bootstrap: preparedBootstrap,
           capabilityToolNames: toolSearchRunPlan.capabilityToolNames,
+          spawnWorkspacePolicy: resolveSpawnWorkspacePolicy(
+            preparedToolBase.runtimeCapabilityProfile.policy.inheritedToolPolicySource,
+          ),
           effectiveTools,
           isRawModelRun,
           modelToolsEnabled: toolsEnabled,
