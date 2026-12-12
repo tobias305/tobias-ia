@@ -12,12 +12,18 @@ import { isRetryableGatewayReadError } from "../gateway-errors.ts";
 import { createSessionEventRefreshCoordinator } from "./event-refresh-coordinator.ts";
 import { appendSessionResults } from "./reconcile.ts";
 import {
+  isSubagentSessionKey,
+  MAX_SESSION_LINEAGE_DEPTH,
+  resolveUiSessionNavigationParentKey,
+} from "./session-key.ts";
+import {
   coalesceSessionRefresh,
   completeSessionRefreshWaiters,
   isForegroundReplacement,
   isSameSessionListQuery,
   prepareSessionRefreshOptions,
   queuedSessionRefreshCompletion,
+  retainSessionPaginationWindow,
   sessionListReadNeedsEventRefresh,
   type ManagedSessionList,
   type ManagedSessionListRefresh,
@@ -66,7 +72,7 @@ export function getManagedSessionList(
     readRevision: 0,
     connectionEpoch: null,
     snapshot: { result: null, agentId: null, loading: false, error: null },
-    retainSnapshot: false,
+    retention: null,
     listeners: new Set(),
     coordinator: createSessionEventRefreshCoordinator({
       active: false,
@@ -111,7 +117,7 @@ export function createSessionManagedListRefresh(
     open: (scope: SessionListScope) => ManagedSessionList;
     observations: Pick<
       ReturnType<typeof createSessionRosterObservations>,
-      "accept" | "stageObservedRows" | "mergeRows" | "rowRevision"
+      "accept" | "stageObservedRows" | "mergeRows" | "rowRevision" | "descriptions"
     >;
     nextRevision: () => number;
     isPageActive: () => boolean;
@@ -138,6 +144,7 @@ export function createSessionManagedListRefresh(
     managedLists.get(read.entry.key) === read.entry && host.connection.isCurrent(read.scope);
   const managedIsCurrent = (read: SessionListRead) =>
     readIsCurrent(read) &&
+    read.revision === read.entry.readRevision &&
     (!read.params.pageSize ||
       (read.generation === read.entry.readGeneration &&
         isPageActive() &&
@@ -147,6 +154,7 @@ export function createSessionManagedListRefresh(
     read: SessionListRead,
     response: SessionsListResult,
     result: SessionsListResult | null,
+    workerAncestors: SessionListSnapshot["workerAncestors"],
   ) => {
     const entry = read.entry;
     const next = read.managed!.refresh;
@@ -187,7 +195,9 @@ export function createSessionManagedListRefresh(
     const totalCount =
       response.totalCount ?? (appending ? entry.snapshot.pagination?.totalCount : undefined);
     const pageEnd = (response.offset ?? requestParams.offset ?? 0) + response.sessions.length;
-    const hasMore = response.hasMore ?? (totalCount !== undefined && pageEnd < totalCount);
+    const hasMore =
+      response.nextOffset !== null &&
+      (response.hasMore ?? (totalCount !== undefined && pageEnd < totalCount));
     const pagination = {
       prefixSampledAt: !requestParams.offset ? response.ts : undefined,
       count: receivedKeys.size,
@@ -197,7 +207,13 @@ export function createSessionManagedListRefresh(
     };
     const decorated = host.decorate(nextResult, entry);
     if (decorated) {
-      entry.retainedLimit = Math.max(entry.retainedLimit, decorated.sessions.length);
+      entry.retainedLimit = retainSessionPaginationWindow(
+        { ...entry.scope, limit: entry.retainedLimit },
+        requestParams.offset,
+        response,
+        decorated,
+        host.snapshot(),
+      ).limit;
     }
     const notifyObserved = observations.stageObservedRows(
       observed?.sessions ?? [],
@@ -206,12 +222,16 @@ export function createSessionManagedListRefresh(
       undefined,
       false,
     );
+    if (!next.append) {
+      entry.failedReplacement = false;
+    }
     entry.receivedKeys = receivedKeys;
     entry.connectionEpoch = read.scope.epoch;
     entry.startupRetryAttempt = 0;
     entry.coordinator.acceptWindowExpiry(read.expiry, next.append);
     const snapshot: SessionListSnapshot = {
       readSucceeded: true,
+      workerAncestors,
       pagination,
       result: decorated,
       agentId: agentId ?? null,
@@ -235,6 +255,42 @@ export function createSessionManagedListRefresh(
     notifyObserved();
   };
 
+  const readWorkerAncestors = async (read: SessionListRead, response: SessionsListResult) => {
+    const previous = read.params.offset ? read.entry.snapshot.workerAncestors : undefined;
+    const seen = new Set(previous?.map((row) => row.key));
+    const workers = [];
+    for (const row of response.sessions) {
+      let key = resolveUiSessionNavigationParentKey(row);
+      for (let depth = 0; depth < MAX_SESSION_LINEAGE_DEPTH; depth++) {
+        if (!key || !isSubagentSessionKey(key) || seen.has(key)) {
+          break;
+        }
+        if (!managedIsCurrent(read)) {
+          return undefined;
+        }
+        seen.add(key);
+        const described = await observations.descriptions
+          .describe({ key }, { client: read.scope.client })
+          .catch((error: unknown) => {
+            if (
+              isAwaitingGatewayFailure(error, host.snapshot()) ||
+              isRetryableGatewayReadError(error, "sessions.describe")
+            ) {
+              throw error;
+            }
+            return null;
+          });
+        const worker = described?.session;
+        if (!worker || worker.archived || worker.key !== key) {
+          break;
+        }
+        workers.push(worker);
+        key = resolveUiSessionNavigationParentKey(worker);
+      }
+    }
+    return workers.length ? [...(previous ?? []), ...workers] : previous;
+  };
+
   const execute = async (read: SessionListRead) => {
     const entry = read.entry;
     let result: SessionsListResult | null = null;
@@ -251,6 +307,10 @@ export function createSessionManagedListRefresh(
       );
       const response = window?.result ?? null;
       read.expiry = window?.expiry;
+      const workerAncestors =
+        response && read.params.excludeSubagentKeys
+          ? await readWorkerAncestors(read, response)
+          : undefined;
       if (readIsCurrent(read) && (read.managed || hasDemand())) {
         // Settled reads are no longer joinable from synchronous publication listeners.
         entry.reads.delete(read);
@@ -264,13 +324,16 @@ export function createSessionManagedListRefresh(
           }
           result = host.reconcileList(response, read.revision, read.params.agentId);
           if (read.managed && response) {
-            acceptManaged(read, response, result);
+            acceptManaged(read, response, result, workerAncestors);
           }
         }
       }
     } catch (error) {
       failure = { error };
-      if (readIsCurrent(read) && read.managed) {
+      if (read.managed && managedIsCurrent(read)) {
+        if (!read.managed.refresh.append) {
+          entry.failedReplacement = true;
+        }
         if (error instanceof GatewayProtocolRequestError && error.gatewayCode === "FORBIDDEN") {
           entry.deniedConnectionEpoch = read.scope.epoch;
         }
@@ -577,7 +640,7 @@ export function createSessionManagedListRefresh(
       refresh: ManagedSessionListRefresh,
       isCurrent: () => boolean = () => true,
     ): Promise<void> {
-      entry.retainSnapshot = true;
+      entry.retention = "snapshot";
       if (!refresh.background || entry.pending) {
         return refreshManaged(entry, refresh);
       }
@@ -595,6 +658,45 @@ export function createSessionManagedListRefresh(
           await refreshManaged(entry, queued);
         }
       });
+    },
+    loadMore(entry: ManagedSessionList): Promise<void> {
+      if (entry.nextPage) {
+        return entry.nextPage;
+      }
+      const scope = host.connection.capture();
+      if (!scope) {
+        return Promise.resolve();
+      }
+      entry.retention = "snapshot";
+      const appending = [...entry.reads].some((read) => read.managed?.refresh.append);
+      const nextPage = Promise.resolve(entry.pending)
+        .then(async () => {
+          if (
+            appending ||
+            !host.connection.isCurrent(scope) ||
+            managedLists.get(entry.key) !== entry
+          ) {
+            return;
+          }
+          const { pagination, result } = entry.snapshot;
+          // An omitted cursor falls back to accumulated rows; an explicit null is terminal.
+          const page = pagination ?? result;
+          if (!page || entry.failedReplacement) {
+            await refreshManaged(entry, { append: false });
+          } else if (page.hasMore && page.nextOffset !== null) {
+            await refreshManaged(entry, {
+              append: true,
+              offset: page.nextOffset ?? result?.sessions.length,
+            });
+          }
+        })
+        .finally(() => {
+          if (entry.nextPage === nextPage) {
+            entry.nextPage = undefined;
+          }
+        });
+      entry.nextPage = nextPage;
+      return nextPage;
     },
     refreshPrimary,
     get primaryPending() {

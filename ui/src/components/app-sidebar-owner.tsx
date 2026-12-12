@@ -409,24 +409,17 @@ export class AppSidebarOwner extends AppSidebarSessionNavigationElement implemen
     );
     // Server pages include workers and scheduled/system sessions hidden by the projection.
     for (;;) {
-      const previous = this.sessionData.sessionsResult;
-      const offset = previous?.nextOffset ?? previous?.sessions.length;
-      await this.sessionData.loadMoreSidebarSessions();
+      const more = await this.sessionData.loadMoreSidebarSessions();
       if (
+        more === undefined ||
         this.context.sessions !== sessions ||
         this.sidebarAgentsMode !== mode ||
         this.effectiveSessionsGrouping() !== grouping ||
         !sessions.isConnectionScopeCurrent(scope) ||
-        query() !== initialQuery ||
-        this.sessionData.sessionListError
+        query() !== initialQuery
       ) {
         return;
       }
-      const result = this.sessionData.sessionsResult;
-      const more =
-        result?.hasMore &&
-        result.nextOffset !== null &&
-        (result.nextOffset ?? result.sessions.length) !== offset;
       if (!more || readRows().some((row) => !previousKeys.has(row.key))) {
         break;
       }

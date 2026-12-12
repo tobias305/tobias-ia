@@ -15,8 +15,13 @@ import {
   CHILD_SESSION_ROSTER_PAGE_SIZE,
   childSessionListQuery,
 } from "../lib/sessions/child-session-data.ts";
-import type { SessionCapability } from "../lib/sessions/index.ts";
+import type {
+  SessionCapability,
+  SessionListOptions,
+  SessionListSnapshot,
+} from "../lib/sessions/index.ts";
 import { normalizeAgentId } from "../lib/sessions/session-key.ts";
+import { prepareSessionRefreshOptions } from "../lib/sessions/session-list-query.ts";
 import {
   discardEmptyChildSessionSnapshot,
   applySidebarChildSessionSnapshot,
@@ -52,8 +57,8 @@ import {
 } from "./session-data-catalog.ts";
 import {
   hasSidebarListFilter,
-  clearSidebarSessionListError,
   publishScopedSessionError,
+  publishFilteredSidebarSessionList,
   publishSidebarSessionList,
   refreshSidebarSessionList,
   scheduleFilteredSidebarSessions,
@@ -66,6 +71,7 @@ import {
 import { SessionLineageOwner } from "./session-lineage.ts";
 import { SessionMutationOwner } from "./session-mutation-scope.ts";
 import { SidebarOwnerSessionCounts } from "./sidebar-owner-session-counts.ts";
+import { SidebarProjectionMemo } from "./sidebar-projection-cache.ts";
 
 /** Gateway-backed session-list and external-catalog data ownership. */
 export class SessionDataOwner implements SessionCatalogDataOwner {
@@ -75,6 +81,83 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   loadingMoreSessionCatalogIds: ReadonlySet<string> = new Set();
   visibleSessionLimits: ReadonlyMap<string, number> = new Map();
   sessionsResult: SessionsListResult | null = null;
+  private continuation?: {
+    scope: SessionListOptions;
+    snapshot: SessionListSnapshot;
+    observation?: ReturnType<SessionCapability["observeList"]>;
+  };
+  readonly sessionListProjection = new SidebarProjectionMemo<SessionsListResult | null>();
+
+  get sidebarContinuation():
+    | { scope: SessionListOptions; snapshot: SessionListSnapshot }
+    | undefined {
+    return this.continuation;
+  }
+
+  async loadMoreSidebarSessions(): Promise<boolean | undefined> {
+    const sessions = this.context.sessions;
+    const connection = sessions.captureConnectionScope();
+    if (!connection) {
+      return undefined;
+    }
+    const entry =
+      this.continuation ?? this.observeSidebarContinuation(this.sidebarContinuationQuery());
+    await sessions.refreshList({ ...entry.scope, append: true });
+    if (
+      this.continuation !== entry ||
+      !sessions.isConnectionScopeCurrent(connection) ||
+      entry.snapshot.readSucceeded === false ||
+      entry.snapshot.error
+    ) {
+      return undefined;
+    }
+    return (entry.snapshot.pagination ?? entry.snapshot.result)?.hasMore === true;
+  }
+
+  private sidebarContinuationQuery(): SessionListOptions {
+    return {
+      ...prepareSessionRefreshOptions(
+        this.sessionListQuery(this.inputs.expandedAgentId()),
+        this.context.gateway.snapshot,
+      ),
+      excludeSubagentKeys: true,
+    };
+  }
+
+  private observeSidebarContinuation(scope: SessionListOptions) {
+    const sessions = this.context.sessions;
+    const entry: NonNullable<typeof this.continuation> = {
+      scope,
+      snapshot: sessions.listSnapshot(scope),
+    };
+    this.continuation = entry;
+    this.continuationSessionListError = entry.snapshot.error;
+    entry.observation = sessions.observeList(scope, (snapshot) => {
+      if (this.continuation !== entry) {
+        return;
+      }
+      if (entry.snapshot.error !== snapshot.error) {
+        this.continuationSessionListError = snapshot.error;
+      }
+      entry.snapshot = snapshot;
+      if (hasSidebarListFilter(this.inputs)) {
+        publishFilteredSidebarSessionList(
+          this,
+          sessions.listSnapshot(this.sessionListQuery(this.inputs.expandedAgentId())),
+        );
+      } else if (sessions.presentation.agentId === scope.agentId) {
+        this.updateSessions(sessions);
+      }
+    });
+    return entry;
+  }
+
+  private retireSidebarContinuation(): void {
+    const entry = this.continuation;
+    this.continuation = undefined;
+    entry?.observation?.dispose();
+    this.continuationSessionListError = null;
+  }
   sessionsAgentId: string | null = null;
   sessionsLoading = false;
   sessionsStartupPending = false;
@@ -85,7 +168,13 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   activeSessionLineageRoot: GatewaySessionRow | null = null;
   activeSessionLineageSelectedRow: GatewaySessionRow | null = null;
   sessionMutationError: string | null = null;
-  sessionListError: string | null = null;
+  private primarySessionListError: string | null = null;
+  private observedPrimarySessionListError: string | null = null;
+  private continuationSessionListError: string | null = null;
+
+  get sessionListError(): string | null {
+    return this.primarySessionListError ?? this.continuationSessionListError;
+  }
   presencePayload: PresencePayload | undefined;
   presenceInstanceId?: string;
   readonly ownerCounts = new SidebarOwnerSessionCounts(() => this.requestSessionDataUpdate());
@@ -116,7 +205,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   private agentSelectionIntentRevision: number | undefined;
   private sessionsSource: SessionCapability | null = null;
   private observedCanonicalListError: string | null | undefined;
-  private filteredSessionScope: string | null = null;
+  private sessionListScopeKey: string | null = null;
   private unsubscribeFilteredSessions: (() => void) | null = null;
   childSessionScope: SidebarChildSessionScope = { pendingParents: new Set() };
   private childSessionCanonicalListRevision: number | null = null;
@@ -268,6 +357,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
         : undefined;
     roster?.setInvolvingMe(this.inputs.sidebarSessionOwnerFilter().involvingMe);
     if (roster !== this.roster) {
+      this.retireSidebarContinuation();
       this.stopRoster?.();
       this.roster?.setInvolvingMe(false);
       this.roster = roster;
@@ -293,7 +383,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       Boolean(this.inputs.contextualSidebar),
       this.inputs.sidebarAgentsMode,
       this.inputs.connected,
-      this.filteredSessionScope,
+      this.sessionListScopeKey,
     ];
   }
 
@@ -334,6 +424,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       return;
     }
     this.ownerCounts.dispose();
+    this.retireSidebarContinuation();
     this.resetChildSessionState();
     this.retireFilteredSessions();
     this.sessionsSource = null;
@@ -425,11 +516,14 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
           : [];
       this.sessionCatalogPageDepths.clear();
     }
+    if (agentChanged) {
+      this.retireSidebarContinuation();
+    }
     if (agentChanged && !ownsCurrentCanonicalList) {
       // A replacement capability may publish its new-agent list before selection synchronizes.
       this.clearSessionCache();
     }
-    this.bindFilteredSessions();
+    this.bindSessionList();
     this.requestSessionDataUpdate();
 
     if (
@@ -503,7 +597,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     }
     publishSidebarSessionList(this, { ...snapshot, ...presentation });
     if (listErrorChanged) {
-      this.sessionListError = listError;
+      this.publishPrimarySessionListError(listError);
     }
     this.requestSessionDataUpdate();
   };
@@ -588,6 +682,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   }
 
   private clearSessionCache(): void {
+    this.retireSidebarContinuation();
     this.childSessionCanonicalListRevision = null;
     this.sessionsResult = null;
     this.sessionsAgentId = null;
@@ -601,29 +696,38 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   private retireFilteredSessions(): void {
     this.unsubscribeFilteredSessions?.();
     this.unsubscribeFilteredSessions = null;
-    this.filteredSessionScope = null;
+    this.sessionListScopeKey = null;
   }
 
-  private bindFilteredSessions(): void {
+  private bindSessionList(): void {
     const sessions = this.context.sessions;
-    if (this.inputs.sidebarAgentsMode === "roster" || !hasSidebarListFilter(this.inputs)) {
+    if (this.inputs.sidebarAgentsMode === "roster") {
       this.retireFilteredSessions();
       return;
     }
     const normalizedAgentId = normalizeAgentId(this.inputs.expandedAgentId());
     const query = this.sessionListQuery(normalizedAgentId);
     const scopeKey = JSON.stringify(query);
-    if (this.filteredSessionScope === scopeKey) {
+    if (this.sessionListScopeKey === scopeKey) {
       return;
     }
+    this.retireSidebarContinuation();
     this.retireFilteredSessions();
-    this.filteredSessionScope = scopeKey;
+    this.sessionListScopeKey = scopeKey;
+    if (!hasSidebarListFilter(this.inputs)) {
+      const scope = this.sidebarContinuationQuery();
+      if (sessions.listSnapshot(scope).readSucceeded !== undefined) {
+        this.observeSidebarContinuation(scope);
+        void sessions.refreshList({ ...scope, force: true });
+      }
+      return;
+    }
     this.unsubscribeFilteredSessions = subscribeFilteredSidebarSessions(
       this,
       sessions,
       query,
       () =>
-        this.filteredSessionScope === scopeKey &&
+        this.sessionListScopeKey === scopeKey &&
         this.context.sessions === sessions &&
         this.inputs.sidebarSessionStatusFilter() === query.archivedFilter &&
         this.sessionListQuery(this.inputs.expandedAgentId()).agentId === query.agentId,
@@ -634,8 +738,11 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     if (this.inputs.sidebarAgentsMode === "roster") {
       return rosterActivityStore(this.context).refresh();
     }
-    this.bindFilteredSessions();
-    return refreshSidebarSessionList(this, { affectedAgentId });
+    this.bindSessionList();
+    return refreshSidebarSessionList(this, {
+      affectedAgentId,
+      continuationQuery: this.continuation?.scope,
+    });
   }
 
   /** Gateway time crossed a saved pin's wake outside the sidebar window. */
@@ -645,12 +752,8 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       : this.context.sessions.wakeList(this.sessionListQuery(this.inputs.expandedAgentId()));
 
   scheduleSidebarSessions(): Promise<void> {
-    this.bindFilteredSessions();
+    this.bindSessionList();
     return scheduleFilteredSidebarSessions(this, () => this.unsubscribeFilteredSessions);
-  }
-
-  loadMoreSidebarSessions(): Promise<void> {
-    return refreshSidebarSessionList(this, { agentId: this.sessionsAgentId, append: true });
   }
 
   retireStaleChildSessions(revalidating: ReadonlySet<string>): void {
@@ -739,9 +842,21 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     this.requestSessionDataUpdate();
   }
 
-  dismissSessionListError = clearSidebarSessionListError.bind(null, this);
+  publishPrimarySessionListError(error: string | null): void {
+    if (error !== this.observedPrimarySessionListError) {
+      this.observedPrimarySessionListError = error;
+      this.primarySessionListError = error;
+    }
+  }
+
+  dismissSessionListError = (): void => {
+    this.primarySessionListError = null;
+    this.continuationSessionListError = null;
+    this.requestSessionDataUpdate();
+  };
 
   resetSessionList(): void {
+    this.retireSidebarContinuation();
     this.retireFilteredSessions();
     this.sessionsLoading = false;
     this.visibleSessionLimits = new Map();
@@ -754,7 +869,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       this.sessionsResult = presentation.resultCached ? null : presentation.result;
       this.sessionsAgentId = presentation.resultCached ? null : presentation.agentId;
     } else {
-      this.bindFilteredSessions();
+      this.bindSessionList();
     }
     this.requestSessionDataUpdate();
   }
