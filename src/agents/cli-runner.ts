@@ -274,6 +274,10 @@ async function runPreparedCliAgentOwned(
   const forkImages = context.historyImages ?? context.forkImages;
   let inspectedForkImages = forkImages;
   const promptForHooks = context.promptForHooks ?? params.prompt;
+  // The model and policy hooks receive the composed prompt with runtime context;
+  // agent_end records the turn's user message, so it uses the transcript-facing
+  // prompt instead (see docs/reference/transcript-hygiene.md).
+  const agentEndUserPrompt = context.contextEngineTurnPrompt ?? params.prompt;
   const contextWindowFields = () => ({
     ...(context.contextWindowInfo?.tokens
       ? { contextTokenBudget: context.contextWindowInfo.tokens }
@@ -314,7 +318,7 @@ async function runPreparedCliAgentOwned(
     buildAgentHookConversationMessages({
       historyMessages,
       currentTurnMessages: [
-        buildCliHookUserMessage(promptForHooks),
+        buildCliHookUserMessage(agentEndUserPrompt),
         ...(lastAssistant ? [lastAssistant] : []),
       ],
     });
