@@ -1,6 +1,6 @@
 /** Executes an already-prepared model without importing model/auth preparation. */
 import { randomUUID } from "node:crypto";
-import { reasoningTagTextPolicy } from "@openclaw/ai/internal/openai";
+import { answerTokenBudgetPolicy, reasoningTagTextPolicy } from "@openclaw/ai/internal/openai";
 import { defaultApiRegistry } from "@openclaw/ai/internal/runtime";
 import {
   prepareHeadersForSimpleCompletion,
@@ -134,6 +134,7 @@ async function completePreparedModel(params: PreparedCompletionParams): Promise<
   if (strictReasoningTags) {
     reasoningTagTextPolicy.markStrict(completionOptions);
   }
+  answerTokenBudgetPolicy.copy(params.options, completionOptions);
   if (
     !isDiagnosticsTimelineEnabled({ config: params.cfg }) &&
     (!areDiagnosticsEnabledForProcess() || !hasInternalDiagnosticEventListeners())
@@ -183,6 +184,7 @@ async function completePreparedModel(params: PreparedCompletionParams): Promise<
     if (strictReasoningTags) {
       reasoningTagTextPolicy.markStrict(lifecycle.propagatedOptions);
     }
+    answerTokenBudgetPolicy.copy(completionOptions, lifecycle.propagatedOptions);
     const result = await lifecycle.runInTransportContext(() =>
       completeSimple(
         completionModel,

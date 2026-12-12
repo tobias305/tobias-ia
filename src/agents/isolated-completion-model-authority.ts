@@ -1,4 +1,4 @@
-import { supportsOpenAITemperature } from "@openclaw/ai/internal/openai";
+import { answerTokenBudgetPolicy, supportsOpenAITemperature } from "@openclaw/ai/internal/openai";
 import { adjustMaxTokensForThinking } from "@openclaw/ai/internal/shared";
 import type { ThinkLevel } from "../auto-reply/thinking.js";
 import type { Model } from "../llm/types.js";
@@ -47,10 +47,19 @@ export function resolveIsolatedStreamParams(
   if (answerTokenBudget !== undefined && model?.reasoning && thinkLevel !== "off") {
     maxTokens = adjustMaxTokensForThinking(answerTokenBudget, modelMaxTokens, "medium").maxTokens;
   }
-  return {
+  const resolved = {
     ...supported,
     maxTokens: Math.min(maxTokens, modelMaxTokens, supported?.maxTokens ?? maxTokens),
   };
+  if (
+    answerTokenBudget !== undefined &&
+    thinkLevel === "off" &&
+    supported?.maxTokens === undefined
+  ) {
+    // The transport may add thinking room only to a private answer budget, never to a caller ceiling.
+    answerTokenBudgetPolicy.markPrivate(resolved);
+  }
+  return resolved;
 }
 
 export function prepareIsolatedHostAuthorization<
