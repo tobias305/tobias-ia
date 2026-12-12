@@ -157,6 +157,7 @@ export function registerAgentRunContext(
     "projectSessionActive",
     "projectSessionLifecycle",
     "projectSessionMessages",
+    "replyOwnedByPeerSession",
   ] as const) {
     if (context[key] !== undefined) {
       existing[key] = context[key];
