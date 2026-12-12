@@ -5,9 +5,10 @@ import { t } from "../../i18n/index.ts";
 import { registerBrowserEnglish } from "../../i18n/locales/en-browser.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { openExternalUrlSafe } from "../../lib/open-external-url.ts";
-import type { BrowserRequestClient } from "./browser-client.ts";
+import type { BrowserLogin, BrowserRequestClient } from "./browser-client.ts";
 import {
   closeBrowserTab,
+  finishBrowserLogin,
   focusBrowserTab,
   goBrowserHistory,
   isBrowserEvaluateDisabledError,
@@ -71,6 +72,7 @@ export function createBrowserPanel(host: BrowserPanelHost, notify: () => void) {
       return stream;
     },
     suspendView(): void {
+      control.invalidateProbe();
       native.cancelCapture();
       native.presentation.hide();
       input.resetCaptureState();
@@ -146,6 +148,7 @@ export function createBrowserPanel(host: BrowserPanelHost, notify: () => void) {
     },
 
     resetBrowserState(): void {
+      panel.setState("login", null);
       invalidateViewOperations();
       panel.setState("running", null);
       panel.setState("canAutoResizeViewport", false);
@@ -219,8 +222,12 @@ export function createBrowserPanel(host: BrowserPanelHost, notify: () => void) {
         }
         panel.setState("running", snapshot.running);
         panel.setState("canAutoResizeViewport", snapshot.canAutoResizeViewport);
-        if (active) {
-          control.probe(client);
+        if (active || host.sessionKey) {
+          const loginTarget = panel.login?.tab.targetId;
+          control.probe(
+            client,
+            Boolean(loginTarget && !snapshot.tabs.some((tab) => tab.targetId === loginTarget)),
+          );
         }
         panel.setState(
           "tabs",
@@ -543,7 +550,12 @@ export function createBrowserPanel(host: BrowserPanelHost, notify: () => void) {
       }
       await panel.runAction(async (client) => {
         const epoch = operations.epoch;
+        const closing = panel.tabs.find((tab) => tab.id === targetId)?.targetId ?? targetId;
         await closeBrowserTab(client, targetId);
+        if (panel.login?.tab.targetId === closing) {
+          panel.setState("login", null);
+          panel.checkLogin();
+        }
         operations.forgetNavigation(client, targetId);
         if (!operations.isLive(epoch, client)) {
           if (operations.isLive(operations.epoch, client)) {
@@ -585,6 +597,66 @@ export function createBrowserPanel(host: BrowserPanelHost, notify: () => void) {
         }
       }, false);
       await host.updateComplete;
+    },
+
+    checkLogin(): void {
+      const client = operations.captureClient();
+      if (client && host.sessionKey && !host.dashboardTarget) {
+        control.probe(client, true);
+      }
+    },
+
+    showLogin(login?: BrowserLogin): void {
+      if (panel.login?.id === login?.id || !host.sessionKey || host.dashboardTarget) {
+        return;
+      }
+      if (login) {
+        if (panel.mode !== "interact") {
+          panel.exitCaptureModes();
+        }
+        const current =
+          !operations.route && panel.controlling
+            ? panel.tabs.find((tab) => tab.targetId === login.tab.targetId)
+            : undefined;
+        void panel.selectTab(current?.id ?? login.tab.targetId, current ? undefined : login.tab, {
+          focusBrowserTab: false,
+        });
+      }
+      panel.setState("login", login ?? null);
+    },
+
+    async finishLogin(cancel: boolean): Promise<void> {
+      const login = panel.login;
+      const client = operations.captureClient();
+      if (!client || !login || login.sending) {
+        return;
+      }
+      const sending = { ...login, sending: true };
+      panel.setState("login", sending);
+      panel.setState("errorText", null);
+      try {
+        await finishBrowserLogin(client, login.id, cancel);
+        if (panel.login === sending) {
+          panel.setState("login", null);
+          panel.setState(
+            "noticeText",
+            t(
+              cancel
+                ? "browser.loginCancelled"
+                : panel.controlling
+                  ? "browser.loginReturnedHeld"
+                  : "browser.loginReturned",
+            ),
+          );
+        }
+      } catch {
+        if (panel.login === sending) {
+          panel.setState("login", login);
+          panel.setState("errorText", t("browser.loginNotifyFailed"));
+          errorFromAction = true;
+          panel.checkLogin();
+        }
+      }
     },
 
     /** Take control from the agent, or hand it back. */

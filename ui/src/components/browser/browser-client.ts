@@ -260,7 +260,14 @@ export async function listBrowserTabs(client: BrowserRequestClient, prepared?: P
   };
 }
 
-export type BrowserOperatorControl = { available: boolean; controlled: boolean; byYou: boolean };
+export type BrowserLogin = { id: string; tab: BrowserTabTarget };
+export type BrowserOperatorControl = {
+  available: boolean;
+  controlled: boolean;
+  byYou: boolean;
+  login?: BrowserLogin;
+  pendingCancellationId?: string;
+};
 
 /** Read, take or release operator control; while this connection holds it, other input waits. */
 export async function requestBrowserOperatorControl(
@@ -276,7 +283,29 @@ export async function requestBrowserOperatorControl(
   ) {
     throw new Error(t("browser.controlInvalidReply"));
   }
-  return { available: result.available, controlled: result.controlled, byYou: result.byYou };
+  const login = asRecord(result.login);
+  const tab = readBrowserTabTarget(login?.tab);
+  return {
+    available: result.available,
+    controlled: result.controlled,
+    byYou: result.byYou,
+    ...(typeof result.pendingCancellationId === "string" && {
+      pendingCancellationId: result.pendingCancellationId,
+    }),
+    ...(tab && typeof login?.id === "string" && { login: { id: login.id, tab } }),
+  };
+}
+
+export async function finishBrowserLogin(
+  client: BrowserRequestClient,
+  id: string,
+  cancel: boolean,
+) {
+  await browserRequest(client, {
+    method: cancel ? "DELETE" : "POST",
+    path: "/login",
+    body: { id },
+  });
 }
 
 export async function startBrowser(

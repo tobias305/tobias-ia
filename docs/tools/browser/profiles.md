@@ -70,6 +70,22 @@ a workflow hits a step you want to handle yourself, use **Take control** to
 pause agent input on that browser profile without losing the session or closing
 the tab.
 
+### When your agent asks you to sign in
+
+OpenClaw opens the requested tab in the Browser panel. If you're using a
+different chat client, open the same conversation in the Control UI and choose
+**Browser**. Sign in on the site, then choose **Hand back to agent**. OpenClaw
+notifies the agent in that conversation, even if its previous turn ended.
+Choose **Cancel** to stop without handing the tab back. Closing the tab also
+cancels sign-in. If you close it outside OpenClaw, the panel detects that
+change when it next refreshes the tab list.
+
+While sign-in is pending, the agent's browser tool can't see or use this tab.
+It can work in other tabs. This protection applies to the requested tab in
+the running browser service. It doesn't stop streams or recordings or block
+shell access on Chrome's host. **Take control** pauses agent input across the
+profile but still lets the agent view pages.
+
 ### When to use it
 
 - **Sign-ins and 2FA:** Log into an account, complete a passkey or one-time

@@ -1,6 +1,11 @@
 import { t } from "../../i18n/index.ts";
 import { registerBrowserEnglish } from "../../i18n/locales/en-browser.ts";
-import { requestBrowserOperatorControl, type BrowserRequestClient } from "./browser-client.ts";
+import {
+  finishBrowserLogin,
+  requestBrowserOperatorControl,
+  type BrowserRequestClient,
+  type BrowserLogin,
+} from "./browser-client.ts";
 import type { BrowserPanelOperations } from "./browser-panel-operation-ownership.ts";
 import type { BrowserPanelStateWriter } from "./browser-panel-state.ts";
 import { browserRouteKey } from "./browser-target.ts";
@@ -12,6 +17,7 @@ const CONTROL_CHECK_INTERVAL_MS = 30_000;
 interface BrowserPanelControlHost extends BrowserPanelStateWriter<
   "controlling" | "controlAvailable" | "noticeText"
 > {
+  showLogin(login?: BrowserLogin): void;
   readonly operations: Pick<BrowserPanelOperations, "route" | "captureClient">;
 }
 
@@ -24,23 +30,44 @@ export function createBrowserPanelControl(host: BrowserPanelControlHost) {
      * Default routing can resolve to a browser node, where takeover is unavailable; only the
      * Gateway knows the execution target, so ask it once per route and connection.
      */
-    probe(client: BrowserRequestClient): void {
+    probe(client: BrowserRequestClient, force = false): void {
       const routeKey = browserRouteKey(host.operations.route);
-      if (probed?.client === client && probed.routeKey === routeKey) {
+      if (!force && probed?.client === client && probed.routeKey === routeKey) {
         return;
       }
       const probe = { client, routeKey };
       probed = probe;
       void requestBrowserOperatorControl(client, "read").then(
-        (control) => {
-          if (probed === probe) {
-            host.setState("controlAvailable", control.available);
+        async (control) => {
+          const current = () => probed === probe && host.operations.captureClient() === client;
+          if (!current()) {
+            return;
+          }
+          host.setState("controlAvailable", control.available);
+          host.showLogin(control.login);
+          if (!control.pendingCancellationId) {
+            return;
+          }
+          try {
+            await finishBrowserLogin(client, control.pendingCancellationId, true);
+            if (current() && host.noticeText === t("browser.loginNotifyFailed")) {
+              host.setState("noticeText", null);
+            }
+          } catch {
+            if (current()) {
+              probed = undefined;
+              host.setState("noticeText", t("browser.loginNotifyFailed"));
+            }
           }
         },
         () => {
           // Without an answer Take control stays hidden; the next route or client asks again.
         },
       );
+    },
+
+    invalidateProbe(): void {
+      probed = undefined;
     },
 
     /** The Gateway releases control when the holding connection or route goes away. */
