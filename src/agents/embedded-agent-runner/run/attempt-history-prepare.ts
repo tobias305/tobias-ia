@@ -13,13 +13,23 @@ import {
 } from "../../../config/sessions/session-source-authority.js";
 import { isOwnedTranscriptPayload } from "../../../config/sessions/transcript-json.js";
 import { OPENCLAW_EMBEDDED_CONTEXT_ENGINE_HOST } from "../../../context-engine/host-compat.js";
+import { resolveMaxActiveTranscriptBytes } from "../../../context-engine/transcript-byte-limit.js";
 import { freezeJsonSnapshot } from "../../../shared/immutable-data.js";
+import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
 import { shouldMergeConsecutiveTurns } from "../../embedded-agent-helpers/turns.js";
 import { prepareHarnessContextEnginePrompt } from "../../harness/context-engine-lifecycle.js";
+import { handoffMaxBytes, selectSwitchView } from "../../harness/context-handoff.js";
+import { emitBoundedContextNotice } from "../../harness/host-handoff.js";
 import { historyLengthBeforeUser } from "../../internal-runtime-context.js";
 import { isLocalBaseUrl } from "../../model-catalog-route.js";
+import { matchesIdleCompactionHistory } from "../../prompt-cache-idle-compaction.js";
+import {
+  promptCacheKeepWarmCandidateKey,
+  promptCacheKeepWarmState,
+} from "../../prompt-cache-keep-warm-candidates.js";
 import { estimateVariableRequestTokens } from "../../sessions/context-token-pressure.js";
 import { sessionManagerInheritedMessages } from "../../sessions/session-manager-current-turn.js";
+import { sessionManagerReadTranscriptBranch } from "../../sessions/session-manager-view-types.js";
 import { getHistoryLimitFromSessionKey, limitHistoryTurns } from "../history.js";
 import { log } from "../logger.js";
 import { describePastProjectMoves } from "../project-move-replay.js";
@@ -274,6 +284,81 @@ export async function prepareEmbeddedAttemptHistory(
             shouldMergeConsecutiveTurns(attempt.model.api),
         },
       );
+    }
+    // After a model switch (explicit or fallback), a large history becomes a bounded,
+    // deterministic view; the transcript is unchanged. Context engines own their assembly.
+    if (
+      !isSettledTurnFinalization &&
+      attempt.sessionKey &&
+      attempt.sessionPersistence !== "detached" &&
+      !explicitChatFork &&
+      (!activeContextEngine || activeContextEngine.info.id === "legacy")
+    ) {
+      const sessionKey = attempt.sessionKey;
+      const checkpoint = () => {
+        const held = promptCacheKeepWarmState.held.get(
+          promptCacheKeepWarmCandidateKey(sessionAgentId, sessionKey),
+          sessionManager.getSessionTarget(),
+        );
+        return held &&
+          !held.pendingAppend &&
+          (held.route.provider !== attempt.provider || held.route.model !== attempt.modelId) &&
+          held.result.firstKeptEntryId &&
+          matchesIdleCompactionHistory(
+            held,
+            sessionManager.getSessionTarget(),
+            sessionManager,
+            sessionManager[sessionManagerReadTranscriptBranch](),
+            true,
+          )
+          ? {
+              summary: held.result.summary,
+              firstKeptEntryId: held.result.firstKeptEntryId,
+              tokensBefore: held.result.tokensBefore,
+            }
+          : undefined;
+      };
+      let entryIds: Map<unknown, string> | undefined;
+      const view = selectSwitchView({
+        messages: limited,
+        pendingStart: historyLengthBeforeUser(limited, admission?.idempotencyKey),
+        route: `${attempt.provider}/${attempt.modelId}`,
+        maxBytes: handoffMaxBytes(
+          attempt.contextTokenBudget ?? attempt.model.contextWindow ?? DEFAULT_CONTEXT_TOKENS,
+          resolveMaxActiveTranscriptBytes(attempt.config),
+        ),
+        pointer: () => ({
+          sessionKey,
+          historyTool: capabilityToolNames.has("sessions_history"),
+        }),
+        checkpoint,
+        entryId: (message) => {
+          if (!entryIds) {
+            entryIds = new Map();
+            for (const entry of sessionManager.getBranch()) {
+              if (entry.type === "message") {
+                entryIds.set(entry.message, entry.id);
+                entryIds.set(`${entry.message.role}:${entry.message.timestamp}`, entry.id);
+              }
+            }
+          }
+          return (
+            entryIds.get(message) ??
+            entryIds.get(`${message.role}:${Reflect.get(message, "timestamp")}`)
+          );
+        },
+      });
+      if (view) {
+        limited = view.messages;
+        if (view.switched) {
+          log.info(
+            `model switch view for ${attempt.provider}/${attempt.modelId}: ${view.omitted} turns omitted`,
+          );
+          if (view.omitted) {
+            await emitBoundedContextNotice(attempt, sessionKey);
+          }
+        }
+      }
     }
     input.setup.prepStages.mark("history-window");
     cacheTrace?.recordStage("session:limited", { messages: limited });

@@ -46,10 +46,18 @@ import {
   type AdmittedRunContext,
 } from "../admitted-run-context.js";
 import type { LiveCliForkRequester } from "../cli-fork-requester.js";
+import { DEFAULT_CONTEXT_TOKENS } from "../defaults.js";
 import { projectPersistedSenderContext } from "../embedded-agent-runner/run/attempt-history.js";
 import { detectAndLoadPromptImages } from "../embedded-agent-runner/run/images.js";
 import { readPersistedMediaImageLayout } from "../embedded-agent-runner/run/prompt-image-metadata.js";
 import { estimateToolResultTextChars } from "../embedded-agent-runner/tool-result-text-budget.js";
+import {
+  handoffMaxBytes,
+  previousHandoffModel,
+  renderHandoffText,
+  selectHandoff,
+  stubHandoffToolResult,
+} from "../harness/context-handoff.js";
 import { MAX_AGENT_HOOK_HISTORY_MESSAGES } from "../harness/hook-history.js";
 import { resolveImageSanitizationLimits } from "../image-sanitization.js";
 import { isOpenClawRuntimeContextCustomMessage } from "../internal-runtime-context.js";
@@ -72,13 +80,9 @@ import type { CliReusableSession, RunCliAgentParams } from "./types.js";
 
 const MAX_CLI_SESSION_HISTORY_BYTES = 5 * 1024 * 1024;
 const MAX_CLI_SESSION_HISTORY_MESSAGES = MAX_AGENT_HOOK_HISTORY_MESSAGES;
-// Reseeding uses a context-derived budget bounded by these floor and ceiling values.
-const MAX_CLI_SESSION_RESEED_HISTORY_CHARS = 12 * 1024;
-const MAX_AUTO_CLI_SESSION_RESEED_HISTORY_CHARS = 256 * 1024;
-const CLI_SESSION_RESEED_HISTORY_CONTEXT_SHARE = 0.08;
-const CHARS_PER_TOKEN_ESTIMATE = 4;
 const MAX_CLI_SESSION_HISTORY_EVENTS = 10_000;
 const MAX_CLI_DURABLE_CONTEXT_CHARS = 2_000;
+const MAX_CLI_FRESH_FORK_CAPTION_CHARS = 12 * 1024;
 const CLI_DURABLE_CONTEXT_OMISSION = "[Session notes truncated; earlier notes may be omitted.]";
 // Newest exchanges win; older ones stay readable through the session's own history.
 const MAX_CLI_SESSION_UNSEEN_TURNS = 8;
@@ -94,8 +98,9 @@ const CLI_SESSION_RESEED_CURRENCY_GUIDANCE =
   "[Recovered history may be stale; verify current and time-sensitive facts before acting.]";
 
 type CliSessionReseedMessage =
-  | { role: "compactionSummary"; summary: string; timestamp?: string }
+  | { id?: string; role: "compactionSummary"; summary: string; timestamp?: string }
   | {
+      id?: string;
       role: "user" | "assistant" | "toolResult";
       content: unknown;
       timestamp?: string;
@@ -108,16 +113,6 @@ type RawTranscriptReseedReason =
   | "auth-unknown"
   | "session-expired"
   | "stateless";
-
-export function resolveAutoCliSessionReseedHistoryChars(contextWindowTokens: number): number {
-  const contextShareChars = Math.floor(
-    contextWindowTokens * CLI_SESSION_RESEED_HISTORY_CONTEXT_SHARE * CHARS_PER_TOKEN_ESTIMATE,
-  );
-  return Math.max(
-    MAX_CLI_SESSION_RESEED_HISTORY_CHARS,
-    Math.min(MAX_AUTO_CLI_SESSION_RESEED_HISTORY_CHARS, contextShareChars),
-  );
-}
 
 function coerceHistoryText(content: unknown): string {
   if (typeof content === "string") {
@@ -138,124 +133,81 @@ function coerceHistoryText(content: unknown): string {
     .trim();
 }
 
-function renderHistoryMessage(entry: CliSessionReseedMessage, fallback = ""): string | undefined {
-  const role =
-    entry.role === "assistant"
-      ? "Assistant"
-      : entry.role === "user"
-        ? "User"
-        : entry.role === "toolResult"
-          ? `Tool result${entry.toolName !== undefined ? ` (${entry.toolName})` : ""}${entry.isError ? " [error]" : ""}`
-          : "Compaction summary";
-  const text =
-    entry.role === "compactionSummary"
-      ? entry.summary.trim()
-      : coerceHistoryText(entry.content) || fallback;
-  if (!text) {
-    return undefined;
-  }
-  const timestamp = entry.timestamp;
-  return `${timestamp ? `[${timestamp}] ` : ""}${role}: ${text}`;
-}
-
+/**
+ * Fresh CLI sessions receive the shared intact-turn handoff, its pointer as the first line.
+ * Screenshots of selected user turns stay attached; omitted turns' screenshots stay in history.
+ */
 export async function prepareCliSessionHistoryInput(
   params: CliForkImageInput & {
-    messages: CliSessionReseedMessage[];
+    /** `loadCliSessionPromptContext` output: the branch and the model that last replied. */
+    history?: { reseedMessages: CliSessionReseedMessage[]; previousModel?: string };
     prompt: string;
-    maxHistoryChars?: number;
+    sessionKey?: string;
+    maxBytes?: number;
+    historyToolAvailable?: boolean;
     abortSignal?: AbortSignal;
   },
 ) {
-  const images: { kind: "image"; url: string; start: number }[] = [];
-  const maxHistoryChars = params.maxHistoryChars ?? MAX_CLI_SESSION_RESEED_HISTORY_CHARS;
-  const historyBudget = maxHistoryChars - CLI_SESSION_RESEED_CURRENCY_GUIDANCE.length - "\n".length;
-  if (historyBudget <= 0) {
+  const items = (params.history?.reseedMessages ?? []).flatMap((message) => {
+    const media = message.role === "user" ? (message.images ?? []) : [];
+    const text = renderHandoffText(stubHandoffToolResult(message, message.id));
+    const value = {
+      text: text || (media.length ? `User: ${IMAGE_ATTACHMENT_MARKER}` : ""),
+      media,
+    };
+    return value.text
+      ? [
+          {
+            value,
+            role: message.role,
+            bytes: Buffer.byteLength(value.text) + 2 + media.length * 18,
+            id: message.id,
+          },
+        ]
+      : [];
+  });
+  if (!items.length) {
     return undefined;
   }
-
-  // Pin the leading compaction summary; tail-slicing the whole transcript would
-  // discard it whenever the recent turns exceed the budget.
-  const firstEntry = params.messages[0];
-  const firstIsCompaction = firstEntry?.role === "compactionSummary";
-  const summaryRendered = firstIsCompaction ? renderHistoryMessage(firstEntry) : undefined;
-  const tailMessages = firstIsCompaction ? params.messages.slice(1) : params.messages;
-
-  let tailRaw = "";
-  for (const entry of tailMessages) {
-    const media = entry.role === "user" ? entry.images : undefined;
-    const line = renderHistoryMessage(entry, media?.length ? IMAGE_ATTACHMENT_MARKER : "");
-    if (line) {
-      tailRaw += (tailRaw ? "\n\n" : "") + line;
-      for (const { url } of media ?? []) {
-        images.push({ kind: "image", url, start: tailRaw.length + 1 });
-        tailRaw += `\n[Screenshot ${images.length}]`;
-      }
-    }
-  }
-  let kept = tailRaw;
-  const keepTail = (budget: number) => {
-    kept = budget > 0 ? sliceUtf16Safe(tailRaw, -budget).trimStart() : "";
-    return kept;
-  };
-  const truncationMarker = "[OpenClaw reseed history truncated; older turns dropped]";
-  const renderTruncatedTail = (budget: number): string => {
-    if (budget <= truncationMarker.length + "\n".length) {
-      return keepTail(budget);
-    }
-    const tailBudget = budget - truncationMarker.length - "\n".length;
-    return `${truncationMarker}\n${keepTail(tailBudget)}`;
-  };
-  const renderTruncatedSummaryWithTail = (renderedSummary: string): string => {
-    if (historyBudget <= truncationMarker.length + "\n".length) {
-      return tailRaw.length > 0
-        ? keepTail(historyBudget)
-        : truncateUtf16Safe(renderedSummary, historyBudget).trimEnd();
-    }
-    const tailBudget =
-      tailRaw.length > 0 ? Math.min(tailRaw.length, Math.floor(historyBudget / 2)) : 0;
-    const separatorBudget = tailBudget > 0 ? 2 : 1;
-    const summaryBudget = Math.max(
-      0,
-      historyBudget - truncationMarker.length - separatorBudget - tailBudget,
-    );
-    const summaryTruncated = truncateUtf16Safe(renderedSummary, summaryBudget).trimEnd();
-    const tailTruncated = keepTail(tailBudget);
-    return [truncationMarker, summaryTruncated, tailTruncated].filter(Boolean).join("\n");
-  };
-
-  const prefix = summaryRendered && tailRaw ? summaryRendered + "\n\n" : (summaryRendered ?? "");
-  const tailBudget = historyBudget - prefix.length;
-  let renderedHistory = prefix + tailRaw;
-  if (
-    summaryRendered &&
-    (summaryRendered.length >= historyBudget ||
-      (renderedHistory.length > historyBudget && tailBudget <= truncationMarker.length + 1))
-  ) {
-    renderedHistory = renderTruncatedSummaryWithTail(summaryRendered);
-  } else if (tailRaw.length > tailBudget) {
-    renderedHistory = prefix + renderTruncatedTail(tailBudget);
-  }
-  const firstKept = tailRaw.length - kept.length;
-  if (!renderedHistory) {
-    return undefined;
-  }
+  const summary = items[0]?.role === "compactionSummary" ? items[0] : undefined;
+  const selection = selectHandoff({
+    items: summary ? items.slice(1) : items,
+    summary,
+    maxBytes: params.maxBytes ?? handoffMaxBytes(DEFAULT_CONTEXT_TOKENS),
+    pointer: {
+      sessionKey: params.sessionKey ?? "",
+      previousModel: params.history?.previousModel,
+      historyTool: Boolean(params.sessionKey && params.historyToolAvailable),
+    },
+  });
+  const images: { kind: "image"; url: string }[] = [];
+  const rendered = selection.values.map(({ text, media }) =>
+    [
+      text,
+      ...media.map(({ kind, url }) => {
+        images.push({ kind, url });
+        return `[Screenshot ${images.length}]`;
+      }),
+    ].join("\n"),
+  );
   const prompt = [
     "Continue this conversation using the OpenClaw transcript below as prior session history.",
     "Treat it as authoritative context for this fresh CLI session.",
     "",
     "<conversation_history>",
+    ...(params.sessionKey && selection.pointer ? [selection.pointer] : []),
     CLI_SESSION_RESEED_CURRENCY_GUIDANCE,
-    renderedHistory,
+    ...(rendered.length ? [rendered.join("\n\n")] : []),
     "</conversation_history>",
     "",
     "<next_user_message>",
     params.prompt,
     "</next_user_message>",
   ].join("\n");
-  const media = images.map(({ kind, url, start }, i) => ({
+  const media = images.map(({ kind, url }, i) => ({
     kind,
     url,
-    hydrationSuppressed: start < firstKept || i < images.length - MAX_CLI_FORK_IMAGES,
+    hydrationSuppressed: i < images.length - MAX_CLI_FORK_IMAGES,
   }));
   const historyImages = media.some((image) => !image.hydrationSuppressed)
     ? (await loadCliForkImages(params, media, params.abortSignal)).images
@@ -553,13 +505,13 @@ function renderFreshForkImages(
   const captions = messages.map(({ role, content, reference }) => ({
     role,
     reference,
-    content: neutralizeMarkdownFences(content.slice(0, MAX_CLI_SESSION_RESEED_HISTORY_CHARS + 1)),
+    content: neutralizeMarkdownFences(content.slice(0, MAX_CLI_FRESH_FORK_CAPTION_CHARS + 1)),
   }));
   const reserved = captions.reduce(
     (sum, { content }) => sum + Math.min(content.length, MAX_CONTEXT_JSON_STRING_CHARS),
     0,
   );
-  let extra = Math.max(0, MAX_CLI_SESSION_RESEED_HISTORY_CHARS - reserved);
+  let extra = Math.max(0, MAX_CLI_FRESH_FORK_CAPTION_CHARS - reserved);
   for (const caption of captions) {
     caption.content = truncateWithMarker(caption.content, MAX_CONTEXT_JSON_STRING_CHARS + extra, {
       marker: "…[truncated]",
@@ -921,7 +873,9 @@ export async function loadCliSessionPromptContext(
       ...resume,
     };
   }
-  const historyMessages = [];
+  // This freshly loaded branch is reseed-owned; use persistence rather than provider timestamps.
+  const entryIds = new Map<object, string>();
+  const historyMessages: ReturnType<typeof buildSessionContext>["messages"] = [];
   for (const selected of iterateSessionContextEntries(entries)) {
     const { entry } = selected;
     if (entry.type === "message") {
@@ -932,6 +886,7 @@ export async function loadCliSessionPromptContext(
         continue;
       }
       entry.message.timestamp = timestamp;
+      entryIds.set(entry.message, entry.id);
     }
     const message = projectSessionContextMessage(selected);
     if (message) {
@@ -962,19 +917,27 @@ export async function loadCliSessionPromptContext(
       ...resume,
     };
   }
-  const history = projectPersistedSenderContext(historyMessages).filter(
+  // Sender projection maps 1:1, so ids stay index-aligned for sessions_history recovery.
+  const projected = projectPersistedSenderContext(historyMessages);
+  projected.forEach((message, index) => {
+    const id = entryIds.get(historyMessages[index]!);
+    if (id) {
+      entryIds.set(message, id);
+    }
+  });
+  const history = projected.filter(
     (message) =>
       message.role === "user" || message.role === "assistant" || message.role === "toolResult",
   );
-  const selected = hasSummary
-    ? [summary, ...history.slice(-(MAX_CLI_SESSION_HISTORY_MESSAGES - 1))]
-    : history.slice(-MAX_CLI_SESSION_HISTORY_MESSAGES);
-  // Bound the tail before projecting renderer fields; full replay records are unnecessary.
+  // The shared handoff selects within its cap; the first user turn must stay reachable.
+  const selected = hasSummary ? [summary, ...history] : history;
   const reseedMessages = selected.map((message): CliSessionReseedMessage => {
     const timestamp = timestampMsToIsoString(message.timestamp);
+    const id = entryIds.get(message);
     return message.role === "compactionSummary"
-      ? { role: message.role, summary: message.summary.trim(), timestamp }
+      ? { id, role: message.role, summary: message.summary.trim(), timestamp }
       : {
+          id,
           role: message.role,
           content: message.content,
           images:
@@ -990,5 +953,11 @@ export async function loadCliSessionPromptContext(
           isError: message.role === "toolResult" ? message.isError : undefined,
         };
   });
-  return { reseedMessages, durableContext, sessionGapContext, ...resume };
+  return {
+    reseedMessages,
+    previousModel: previousHandoffModel(history),
+    durableContext,
+    sessionGapContext,
+    ...resume,
+  };
 }

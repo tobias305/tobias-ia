@@ -252,6 +252,7 @@ export async function prepareCodexAttemptContext(
       | ((assertCurrent: () => void) => Promise<JsonValue[]>)
       | undefined;
     historyDeltaItems: JsonValue[] | undefined;
+    historyDeltaCoveredThrough?: string;
     noEngineContinuityProjectionApplied: boolean;
   } = {
     promptText: params.prompt,
