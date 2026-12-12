@@ -1174,7 +1174,8 @@ if (kind === 'corepack') {
             assert.match(process.env.NODE_OPTIONS, /--max-old-space-size=8192/);
             if (spec.failure === 'build') process.exit(42);
             fs.mkdirSync(path.join(target, 'dist'), { recursive: true });
-            fs.writeFileSync(path.join(target, 'dist', 'entry.js'), 'process.exit(0);');
+            const exitCode = spec.failure === 'verification' ? 42 : 0;
+            fs.writeFileSync(path.join(target, 'dist', 'entry.js'), 'console.error("runtime advisory"); process.exitCode = ' + exitCode + ';');
         }
         const child = spawnSync(process.env.ComSpec, ['/d', '/s', '/c', 'pnpm ' + (args[0] === 'build' ? 'nested-build' : 'nested-ui')], { stdio: 'inherit', windowsVerbatimArguments: true });
         assert.equal(child.error, undefined);
@@ -1194,7 +1195,8 @@ $scenarios = @(
     @{ Mode = 'missing'; Failure = 'bootstrap'; Present = $true; Version = '12.0.0' },
     @{ Mode = 'missing'; Failure = 'version'; Present = $false; Version = '12.0.0' },
     @{ Mode = 'corepack'; Failure = 'install'; Present = $false; Version = '12.0.0' },
-    @{ Mode = 'missing'; Failure = 'build'; Present = $true; Version = '12.0.0' }
+    @{ Mode = 'missing'; Failure = 'build'; Present = $true; Version = '12.0.0' },
+    @{ Mode = 'corepack'; Failure = 'verification'; Present = $true; Version = '12.0.0' }
 )
 try {
     foreach ($scenario in $scenarios) {
@@ -1334,6 +1336,7 @@ try {
         )
         .join(",\n"),
       ")",
+      "$batchPath = $env:PATH",
       "$results = foreach ($case in $cases) {",
       "  $caseOutput = New-Object System.Collections.Generic.List[string]",
       "  try {",
@@ -1342,6 +1345,8 @@ try {
       "  } catch {",
       '    $details = ($caseOutput | Select-Object -Last 80) -join "`n"',
       '    [pscustomobject]@{ name = $case.Name; ok = $false; error = "$( $_.Exception.Message )`nNative exit: $LASTEXITCODE`n$details" }',
+      "  } finally {",
+      "    $env:PATH = $batchPath",
       "  }",
       "}",
       "$results | ConvertTo-Json -Compress",
