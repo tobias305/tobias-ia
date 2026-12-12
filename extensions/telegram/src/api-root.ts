@@ -24,6 +24,30 @@ export function normalizeTelegramApiRoot(apiRoot?: string): string {
   return trimmed.replace(/\/+$/u, "");
 }
 
+export function isTelegramLoopbackApiRoot(apiRoot?: string): boolean {
+  if (!apiRoot?.trim()) {
+    return false;
+  }
+  let hostname: string;
+  try {
+    hostname = new URL(apiRoot.trim()).hostname.toLowerCase().replace(/\.$/u, "");
+  } catch {
+    return false;
+  }
+  if (hostname === "localhost") {
+    return true;
+  }
+  if (hostname === "[::1]") {
+    return true;
+  }
+  const ipv4 = hostname.split(".");
+  return (
+    ipv4.length === 4 &&
+    ipv4.every((octet) => /^(?:0|[1-9]\d{0,2})$/u.test(octet) && Number(octet) <= 255) &&
+    Number(ipv4[0]) === 127
+  );
+}
+
 export function hasTelegramBotEndpointApiRoot(apiRoot: unknown): boolean {
   if (typeof apiRoot !== "string" || !apiRoot.trim()) {
     return false;
