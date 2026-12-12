@@ -47,6 +47,8 @@ import {
   isTelegramMessageHasNoTextError,
 } from "./network-errors.js";
 import { buildInlineKeyboard } from "./send.js";
+import { normalizeTelegramPlainTextChunks } from "./telegram-text-delivery.js";
+import { TELEGRAM_TEXT_CHUNK_LIMIT } from "./text-chunk-limit.js";
 
 export type TelegramCallbackMessageRuntime = Pick<
   TelegramMessagePipeline,
@@ -468,10 +470,11 @@ export async function handleTelegramInteractiveCallback(params: {
     },
     respond: {
       reply: async ({ text, buttons }) => {
-        await replyToCallbackChat(
-          text,
-          buttons ? { reply_markup: buildInlineKeyboard(buttons) } : undefined,
-        );
+        const replyParams = buttons ? { reply_markup: buildInlineKeyboard(buttons) } : undefined;
+        const chunks = normalizeTelegramPlainTextChunks(text, TELEGRAM_TEXT_CHUNK_LIMIT);
+        for (const [index, chunk] of chunks.entries()) {
+          await replyToCallbackChat(chunk, index === chunks.length - 1 ? replyParams : undefined);
+        }
       },
       editMessage: async ({ text, buttons }) => {
         await editCallbackMessage(

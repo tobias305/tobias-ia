@@ -75,6 +75,107 @@ it("reports a spooled callback failure to the ingress owner", async () => {
   expect(sendMessageSpy).toHaveBeenCalledExactlyOnceWith(1234, text, undefined);
 });
 
+it("splits an oversized callback reply so the chat keeps working", async () => {
+  const text = `${"a".repeat(3_999)}\n${"b".repeat(2_000)}`;
+  const { callbackHandler, context } = await createCallback(text);
+  const update = { update_id: 405, callback_query: context.callbackQuery };
+  const { result } = await runWithTelegramSpooledReplayUpdate(update, () =>
+    runWithTelegramUpdateProcessingFrame(() => callbackHandler({ ...context, update })),
+  );
+  expect(result).toBeUndefined();
+  const chunks = sendMessageSpy.mock.calls.map(([, chunk]) => chunk as string);
+  expect(chunks).toEqual(["a".repeat(3_999), "b".repeat(2_000)]);
+  for (const chunk of chunks) {
+    expect(chunk.length).toBeLessThanOrEqual(4_000);
+  }
+});
+
+it("replays accepted prefix chunks when a later chunk send fails transiently", async () => {
+  const firstChunk = "a".repeat(4_000);
+  const secondChunk = `\n${"b".repeat(2_000)}`;
+  const { callbackHandler, context } = await createCallback(`${firstChunk}${secondChunk}`);
+  sendMessageSpy.mockImplementationOnce(async () => ({ message_id: 77 }));
+  sendMessageSpy.mockImplementationOnce(async () => {
+    throw new Error("503: Bad Gateway: retry later");
+  });
+  const update = { update_id: 406, callback_query: context.callbackQuery };
+  const first = await runWithTelegramSpooledReplayUpdate(update, () =>
+    runWithTelegramUpdateProcessingFrame(() => callbackHandler({ ...context, update })),
+  );
+  expect(first.value.result?.kind).toBe("failed-retryable");
+  const second = await runWithTelegramSpooledReplayUpdate(update, () =>
+    runWithTelegramUpdateProcessingFrame(() => callbackHandler({ ...context, update })),
+  );
+  expect(second.value.result).toBeUndefined();
+  const chunks = sendMessageSpy.mock.calls.map(([, chunk]) => chunk as string);
+  expect(chunks).toEqual([firstChunk, "b".repeat(2_000), firstChunk, "b".repeat(2_000)]);
+});
+
+it("sends a reply's buttons only with its final chunk", async () => {
+  const text = `${"a".repeat(4_500)}\n${"b".repeat(100)}`;
+  const handler = async ({ respond }: TelegramInteractiveHandlerContext) => {
+    await respond.reply({ text, buttons: [[{ text: "Next", callback_data: "next" }]] });
+    return { handled: true };
+  };
+  registerPluginInteractiveHandler("callback-fixture", {
+    channel: "telegram",
+    namespace: "callback-fixture",
+    // SAFETY: The registry erases channel context; only Telegram dispatches this fixture.
+    handler: (context) => handler(context as TelegramInteractiveHandlerContext),
+  });
+  await createTelegramBotCore({
+    buildContext: buildChannelInboundEventContext,
+    token: "tok",
+    botInfo: telegramBotInfoForTest,
+  });
+  const context = createTelegramCallbackContext({
+    id: "callback-fixture",
+    data: "callback-fixture:choice",
+  });
+  await getOnHandler("callback_query")(context);
+  const params = sendMessageSpy.mock.calls.map((call) => call[2]);
+  expect(params).toEqual([
+    undefined,
+    { reply_markup: { inline_keyboard: [[{ text: "Next", callback_data: "next" }]] } },
+  ]);
+});
+
+it("skips a whitespace-only callback chunk and keeps buttons on the last delivered chunk", async () => {
+  const text = `${"a".repeat(4_000)}\n${"\n".repeat(4_000)}b`;
+  const handler = async ({ respond }: TelegramInteractiveHandlerContext) => {
+    await respond.reply({ text, buttons: [[{ text: "Next", callback_data: "next" }]] });
+    return { handled: true };
+  };
+  registerPluginInteractiveHandler("callback-fixture", {
+    channel: "telegram",
+    namespace: "callback-fixture",
+    // SAFETY: The registry erases channel context; only Telegram dispatches this fixture.
+    handler: (context) => handler(context as TelegramInteractiveHandlerContext),
+  });
+  await createTelegramBotCore({
+    buildContext: buildChannelInboundEventContext,
+    token: "tok",
+    botInfo: telegramBotInfoForTest,
+  });
+  const context = createTelegramCallbackContext({
+    id: "callback-fixture",
+    data: "callback-fixture:choice",
+  });
+  await getOnHandler("callback_query")(context);
+  const calls = sendMessageSpy.mock.calls.map(([chat, chunk, params]) => ({
+    chat,
+    chunk: chunk as string,
+    params,
+  }));
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toEqual({ chat: 1234, chunk: "a".repeat(4_000), params: undefined });
+  expect(calls[1]).toEqual({
+    chat: 1234,
+    chunk: "b",
+    params: { reply_markup: { inline_keyboard: [[{ text: "Next", callback_data: "next" }]] } },
+  });
+});
+
 it("processes a callback action after its acknowledgment expires", async () => {
   answerCallbackQuerySpy.mockRejectedValueOnce(new Error("400: query is too old"));
   const { callbackHandler, context } = await createCallback("Action completed.");
