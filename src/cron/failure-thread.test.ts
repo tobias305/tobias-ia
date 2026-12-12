@@ -6,9 +6,13 @@ import type { CronConfig } from "../config/types.cron.js";
 import { resolveFailureDestination } from "./delivery-plan.js";
 import { makeCronJob } from "./delivery.test-helpers.js";
 import { normalizeCronJobPatch } from "./normalize.js";
+import { createNoopLogger } from "./service.test-harness.js";
 import { mergeCronDelivery, mergeCronFailureAlert } from "./service/delivery-merge.js";
-import { resolveFailureAlert } from "./service/failure-alerts.js";
+import { finalizeCronFailureNotifications, resolveFailureAlert } from "./service/failure-alerts.js";
+import { applyJobPatch } from "./service/jobs.js";
+import type { DeferredCronNotifications } from "./service/state.js";
 import { deliveryToJson } from "./store/delivery-codec.js";
+import { projectCronJobThroughStorageCodec } from "./store/row-codec.js";
 import type { CronDelivery, CronJob } from "./types.js";
 
 const target = { channel: "telegram", to: "-100123456789" };
@@ -80,6 +84,75 @@ describe("failure destination threads", () => {
   it("keeps legacy encoded Telegram topics untouched", () => {
     const encoded = { channel: "telegram", to: "-100123456789:topic:41" };
     expect(alert({ failureAlert: encoded })).toMatchObject({ ...encoded, threadId: undefined });
+  });
+
+  it.each([
+    ["telegram:-1002222222222", {}, 77],
+    ["telegram:-1002222222222", { failureAlert: { threadId: 42 } }, 42],
+    [`telegram:${target.to}`, {}, 41],
+  ] as const)(
+    "routes inherited failure alerts after moving to %s with %j",
+    (to, patch, threadId) => {
+      const job = makeCronJob({ delivery: primary, failureAlert: { threadId: 41 } });
+      applyJobPatch(job, { delivery: { to, threadId: 77 }, ...patch });
+      expect(alert({}, job)).toMatchObject({ to, threadId });
+    },
+  );
+
+  it.each([
+    [{ failureAlert: { threadId: 99 } }, {}],
+    [{}, { accountId: "other-bot" }],
+  ] as const)("keeps the new topic over other routing fields %j %j", (cronConfig, fields) => {
+    const job = makeCronJob({ delivery: primary, failureAlert: { threadId: 41, ...fields } });
+    const to = "telegram:-1002222222222";
+    applyJobPatch(job, { delivery: { to, threadId: 77 } }, { cronConfig });
+    expect(alert(cronConfig, job)).toMatchObject({ to, threadId: 77, ...fields });
+  });
+
+  it("does not mask an encoded topic with the default failure topic after readback", () => {
+    const cronConfig = { failureAlert: { channel: "telegram", threadId: 99 } };
+    const job = makeCronJob({ delivery: primary, failureAlert: { threadId: 41 } });
+    const to = "telegram:-1002222222222:topic:77";
+    applyJobPatch(job, { delivery: { to } }, { cronConfig });
+    expect(alert(cronConfig, projectCronJobThroughStorageCodec(job))).toMatchObject({
+      to,
+      threadId: undefined,
+    });
+  });
+
+  it.each([
+    ["telegram:-1002222222222", 77, "both"],
+    ["telegram:-1002222222222", 77, "clear"],
+    ["telegram:-1002222222222:topic:77", undefined, "alert"],
+    ["telegram:-1002222222222", undefined, "destination"],
+  ] as const)("keeps a direct alert after moving to %s with topic %s", (to, threadId, layer) => {
+    const job = makeCronJob({
+      owner: { sessionKey: "agent:main:main" },
+      delivery: layer === "alert" ? primary : { ...primary, failureDestination: { threadId: 40 } },
+      failureAlert: layer === "destination" ? undefined : { threadId: 41 },
+      state: { consecutiveErrors: 1 },
+    });
+    applyJobPatch(job, {
+      delivery: {
+        to,
+        ...(threadId == null ? {} : { threadId }),
+        ...(layer === "clear" ? { failureDestination: { threadId: null } } : {}),
+      },
+    });
+    const deferredNotifications: DeferredCronNotifications = [];
+    finalizeCronFailureNotifications(
+      { deps: { nowMs: Date.now, log: createNoopLogger() } },
+      {
+        job,
+        alertConfig: alert({}, job),
+        result: { status: "error", startedAt: Date.now() },
+        completionStatus: "failed",
+        deferredNotifications,
+      },
+    );
+    expect(deferredNotifications).toMatchObject([
+      { kind: "failure-alert", route: { to, threadId } },
+    ]);
   });
 
   it("normalizes, merges and persists explicit threads and clears", () => {

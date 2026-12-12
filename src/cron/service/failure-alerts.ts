@@ -101,7 +101,7 @@ function clampNonNegativeInt(value: unknown, fallback: number): number {
   return floored >= 0 ? floored : fallback;
 }
 
-function hasFailureRepairOwner(
+export function hasFailureRepairOwner(
   job: Partial<Pick<CronJob, "owner" | "payload" | "schedule">>,
 ): boolean {
   return Boolean(

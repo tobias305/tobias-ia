@@ -25,7 +25,12 @@ import type {
   CronToolsAllowExecTarget,
   CronToolsAllowProvenance,
 } from "../types.js";
-import { mergeCronDelivery, mergeCronFailureAlert } from "./delivery-merge.js";
+import {
+  canKeepRecipientThread,
+  mergeCronDelivery,
+  mergeCronFailureAlert,
+} from "./delivery-merge.js";
+import { hasFailureRepairOwner, resolveFailureAlert } from "./failure-alerts.js";
 import { resolveInitialCronDelivery } from "./initial-delivery.js";
 import { normalizeDeclarativeLabel } from "./jobs-declarative.js";
 import { cloneCronJobForMutation } from "./jobs-mutation.js";
@@ -323,6 +328,86 @@ export function createJob(
   return job;
 }
 
+function retargetFailureThreads(
+  previous: CronStoredJob,
+  job: CronStoredJob,
+  patch: CronJobPatch,
+  deps: { cronConfig?: CronConfig; defaultAgentId?: string },
+) {
+  const movedChannel = (layer: "alert" | "destination") => {
+    const route = (source: CronStoredJob) =>
+      resolveFailureAlert(
+        { deps },
+        layer === "destination" ? { ...source, failureAlert: {} } : source,
+      );
+    const before = route(previous);
+    const after = route(job);
+    if (before?.mode !== "announce" || after?.mode !== "announce" || !after.to) {
+      return undefined;
+    }
+    if (
+      before.channel === after.channel &&
+      (before.to === after.to ||
+        (before.to && canKeepRecipientThread(before.to, after.to, after.channel, "failure")))
+    ) {
+      return undefined;
+    }
+    return after.channel;
+  };
+  const alert = job.failureAlert;
+  const destination = job.delivery?.failureDestination;
+  const threadId = job.delivery?.threadId;
+  if (
+    job.delivery &&
+    destination &&
+    !destination.to &&
+    destination.threadId != null &&
+    !(patch.delivery?.failureDestination && "threadId" in patch.delivery.failureDestination)
+  ) {
+    const channel = movedChannel("destination");
+    if (channel) {
+      const next = { ...destination, threadId };
+      if (threadId == null && hasFailureRepairOwner(job) && !next.channel && !next.accountId) {
+        next.channel = channel;
+      }
+      job.delivery.failureDestination = next;
+    }
+  }
+  if (
+    alert &&
+    !alert.to &&
+    alert.threadId != null &&
+    !(patch.failureAlert && "threadId" in patch.failureAlert)
+  ) {
+    const channel = movedChannel("alert");
+    if (channel) {
+      job.failureAlert = mergeCronFailureAlert(alert, { threadId: null });
+      const direct =
+        hasFailureRepairOwner(job) &&
+        !alert.channel &&
+        !alert.accountId &&
+        job.delivery?.failureDestination?.threadId == null;
+      if (patch.delivery?.failureDestination?.threadId != null) {
+        return;
+      }
+      const fallback = resolveFailureAlert({ deps }, job)?.threadId;
+      if (threadId != null && (direct || fallback !== threadId)) {
+        job.failureAlert = mergeCronFailureAlert(job.failureAlert, { threadId });
+      } else if (threadId == null) {
+        if (fallback != null && job.delivery) {
+          job.delivery.failureDestination = {
+            ...job.delivery.failureDestination,
+            threadId: undefined,
+          };
+        }
+        if (direct) {
+          job.failureAlert = mergeCronFailureAlert(job.failureAlert, { channel });
+        }
+      }
+    }
+  }
+}
+
 /** Applies a public cron patch in-place, preserving omitted nested fields and validating the result. */
 export function applyJobPatch(
   job: CronStoredJob,
@@ -342,6 +427,7 @@ export function applyJobPatch(
   const previouslyUsedToolRuntime = cronJobUsesToolRuntime(job);
   const explicitlyClearsToolsAllow = patch.payload?.toolsAllow === null;
   const previousScheduleKind = job.schedule.kind;
+  const previousRoute = patch.delivery?.to ? { ...job } : undefined;
   if (patch.ownerProfileId !== undefined) {
     job.ownerProfileId = patch.ownerProfileId;
   }
@@ -514,6 +600,9 @@ export function applyJobPatch(
   }
   if ("sessionKey" in patch) {
     job.sessionKey = normalizeOptionalString(patch.sessionKey);
+  }
+  if (previousRoute) {
+    retargetFailureThreads(previousRoute, job, patch, opts ?? {});
   }
   if (previousScheduleKind === "stream" && job.schedule.kind !== "stream") {
     job.state.streamStatus = undefined;
