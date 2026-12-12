@@ -199,10 +199,14 @@ export async function checkUpdateInstallationSlot(
   await inspectInstallationOwner(root, env);
 }
 
-async function inspectInstallationOwner(root: string, env: NodeJS.ProcessEnv, forPin = false) {
+async function inspectInstallationOwner(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  includeForeground = false,
+) {
   const prefix = resolvePrefix(env);
   const target = await fs
-    .realpath(forPin ? servingGitReleaseSlot(prefix) : path.join(prefix, "openclaw"))
+    .realpath(includeForeground ? servingGitReleaseSlot(prefix) : path.join(prefix, "openclaw"))
     .catch((error: unknown) => {
       if (!hasErrnoCode(error, "ENOENT")) {
         throw error;
@@ -227,7 +231,7 @@ async function inspectInstallationOwner(root: string, env: NodeJS.ProcessEnv, fo
       installedRoots.push(layout.packageRootReal);
     }
   }
-  if (!target || forPin) {
+  if (!target || includeForeground) {
     owner = await readActiveGatewayLockIdentity({
       env,
       requireInspection: true,
@@ -271,7 +275,11 @@ export function gitPinDowngradeRisk(
   return order === null ? null : order > 0;
 }
 
-export async function readGitPinInstallation(root: string, env: NodeJS.ProcessEnv = process.env) {
+/** No owner is undefined; an observed owner with an unreadable version stays explicitly null. */
+export async function readGitUpdateInstallation(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+) {
   const installation = await inspectInstallationOwner(root, env, true);
   if (!installation) {
     return undefined;
@@ -281,7 +289,7 @@ export async function readGitPinInstallation(root: string, env: NodeJS.ProcessEn
     return { root: installation.root, version: await readServingBuildVersion(installation.root) };
   }
   if (owner.pid === process.pid) {
-    return { root: installation.root, version: VERSION };
+    return { root: installation.root, version: VERSION, isCurrentProcess: true as const };
   }
   const { confirmGatewayReachable } = await import("../cli/daemon-cli/restart-health-probe.js");
   const hello = owner.port

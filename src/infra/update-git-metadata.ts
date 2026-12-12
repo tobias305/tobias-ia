@@ -1,9 +1,12 @@
+import path from "node:path";
 import hostedGitInfo from "hosted-git-info";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { runCommandWithTimeout } from "../process/exec.js";
 import { executeGitCommand } from "./git-exec.js";
 import { DEV_BRANCH } from "./update-channels.js";
 import { isFullGitObjectId } from "./update-dev-target.js";
 import { updateInstallRootsMatch } from "./update-install-root.js";
+import type { CommandRunner } from "./update-runner-types.js";
 
 export type GitFetchTarget = { remote: string; mergeRef: string };
 export type GitUpdateSourceHint = { root: string; sha: string; upstreamRef?: string };
@@ -16,6 +19,29 @@ const updateLog = createSubsystemLogger("update");
 const DEV_COMMIT_LIMIT = 5;
 const DEV_COMMIT_SUBJECT_MAX_LENGTH = 120;
 const DEV_COMMIT_LOG_MAX_OUTPUT_BYTES = 8 * 1024;
+
+/** The checkout a release is a worktree of. */
+export async function resolveGitReleaseCheckout(
+  release: string,
+  fallback: string,
+  timeoutMs: number,
+  runCommand: CommandRunner = runCommandWithTimeout,
+) {
+  const res = await runCommand(
+    ["git", "-C", release, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    { timeoutMs },
+  ).catch(() => null);
+  const commonDir = res?.code === 0 ? res.stdout.trim() : "";
+  return path.basename(commonDir) === ".git" ? path.dirname(commonDir) : fallback;
+}
+
+/** Git's storage format determines whether an object ID is complete. */
+export async function readGitObjectIdLength(
+  readGit: (...args: string[]) => Promise<string | null>,
+): Promise<40 | 64 | null> {
+  const format = (await readGit("rev-parse", "--show-object-format"))?.trim();
+  return format === "sha256" ? 64 : format === "sha1" ? 40 : null;
+}
 
 /** Select source authority before requiring its local tracking ref to exist. */
 export async function readGitUpdateFetchTarget(
@@ -134,6 +160,72 @@ function matchRefspec(pattern: string, ref: string): string | undefined {
     : undefined;
 }
 
+/** Expand configured fetch sources to advertised names, without destination ref writes. */
+export async function readGitRemoteFetchRefs(
+  readGit: (...args: string[]) => Promise<string | null>,
+  remote: string,
+): Promise<string[] | null> {
+  // NUL distinguishes an absent key from an explicitly configured empty value.
+  const configured = await readGit("config", "--null", "--get-all", `remote.${remote}.fetch`);
+  if (configured === null) {
+    return null;
+  }
+  const refspecs = configured === "" ? ["HEAD"] : configured.replace(/\0$/u, "").split("\0");
+  const sources = refspecs
+    .filter((ref) => !ref.startsWith("^"))
+    .map((ref) => ref.replace(/^\+/u, "").split(":", 1)[0]!);
+  const objectIdLength = sources.some(isFullGitObjectId)
+    ? await readGitObjectIdLength(readGit)
+    : undefined;
+  if (objectIdLength === null) {
+    return null;
+  }
+  const refs = new Set<string>();
+  // Query one configured source at a time: unrelated namespaces cannot consume the output cap,
+  // and a large mapping set does not move the fetch argv limit into discovery.
+  for (const source of new Set(sources)) {
+    // Exact object sources have no advertised name; Git validates availability during fetch.
+    if (isFullGitObjectId(source)) {
+      continue;
+    }
+    const name = !source || source === "@" ? "HEAD" : source;
+    const patterns = configured === "" || name.includes("*") ? [name] : gitRefSpellings(name);
+    const advertisement = await readGit("ls-remote", "--", remote, ...patterns);
+    if (advertisement === null) {
+      return null;
+    }
+    for (const line of advertisement.split(/\r?\n/u).filter(Boolean)) {
+      const [sha, ref, extra] = line.split("\t");
+      if (!sha || !ref || extra !== undefined || !isFullGitObjectId(sha)) {
+        return null;
+      }
+      if (!ref.endsWith("^{}")) {
+        refs.add(ref);
+      }
+    }
+  }
+  // ls-remote globs also match ref tails. Keep the configured source's exact fetch semantics.
+  if (configured === "") {
+    return refs.has("HEAD") ? ["HEAD"] : [];
+  }
+  const excluded = refspecs.filter((ref) => ref.startsWith("^")).map((ref) => ref.slice(1));
+  const selected = sources.flatMap((source) => {
+    if (isFullGitObjectId(source)) {
+      return source.length === objectIdLength ? [source] : [];
+    }
+    if (source.includes("*")) {
+      return [...refs].filter((name) => matchRefspec(source, name) !== undefined);
+    }
+    const name = gitRefSpellings(!source || source === "@" ? "HEAD" : source).find((candidate) =>
+      refs.has(candidate),
+    );
+    return name ? [name] : [];
+  });
+  return [...new Set(selected)]
+    .filter((ref) => !excluded.some((pattern) => matchRefspec(pattern, ref) !== undefined))
+    .toSorted();
+}
+
 /** Resolve a saved or explicitly pinned destination through Git's configured source mappings. */
 export async function readGitRefFetchTarget(
   readGit: (...args: string[]) => Promise<string | null>,
@@ -199,8 +291,7 @@ export async function readGitRefFetchTarget(
   if (unique.length === 1 && isFullGitObjectId(unique[0]!.mergeRef)) {
     // Git recognizes exact object sources only in the repository’s object format.
     // They need no advertised name; fetch still verifies object availability.
-    const format = await readGit("rev-parse", "--show-object-format");
-    const hexLength = format === "sha256" ? 64 : format === "sha1" ? 40 : null;
+    const hexLength = await readGitObjectIdLength(readGit);
     if (unique[0]!.mergeRef.length === hexLength) {
       return unique[0] ?? null;
     }

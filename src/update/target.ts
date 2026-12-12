@@ -3,12 +3,18 @@ import { validRange } from "semver";
 import { readArchiveEntry } from "../infra/archive.js";
 import { gitCommitPrefixesMatch } from "../infra/git-commit.js";
 import { gitCommandArgv, gitReadOnlyEnvironment } from "../infra/git-exec.js";
+import {
+  retryableGitNetworkOperation,
+  UPDATE_GIT_RETRY_DELAYS_MS,
+  withGitNetworkRetry,
+} from "../infra/git-network-retry.js";
 import { packNpmSpecToArchive, withInstallWorkspace } from "../infra/install-source-utils.js";
 import { isExactRegistryVersion } from "../infra/npm-registry-spec.js";
 import { normalizePackageTagInput } from "../infra/package-tag.js";
 import { parseOpenClawReleaseVersion } from "../infra/semver.js";
 import { DEV_BRANCH, type UpdateChannel } from "../infra/update-channels.js";
 import { fetchNpmTagVersion, resolveNpmChannelTag } from "../infra/update-check.js";
+import { isFullGitObjectId } from "../infra/update-dev-target.js";
 import {
   canResolveRegistryVersionForPackageTarget,
   resolveGlobalInstallSpec,
@@ -26,15 +32,18 @@ import {
   LOCAL_REPLAY_CONFLICT_REASON,
   replayLocalCommits,
 } from "../infra/update-runner-git-replay.js";
-import { fetchGitUpdateTarget, selectChannelTag } from "../infra/update-runner-git-target.js";
+import {
+  fetchGitUpdateTarget,
+  readGitRemoteChannelTarget,
+} from "../infra/update-runner-git-target.js";
 import type { RunStepOptions } from "../infra/update-runner-types.js";
 import type { UpdateStepResult } from "../infra/update-step-result.js";
+import { resolveCommandProcessSignal } from "../process/exec-spawn.js";
 import { runCommandWithTimeout } from "../process/exec.js";
 import {
   parsePackageOpenClawSchemaVersions,
   type OpenClawSchemaVersions,
 } from "../state/openclaw-schema-versions.js";
-import { resolveGitReleaseCheckout } from "./git-wrapper.js";
 
 export type UpdateTarget =
   | { kind: "git"; checkout: string; sha: string; version: string; replayedRoot?: string }
@@ -89,6 +98,29 @@ export function resolveTargetKind(
   requestedChannel?: UpdateChannel,
 ): UpdateTarget["kind"] {
   return requestedChannel === "stable" || requestedChannel === "beta" ? "package" : installed;
+}
+
+/** CLI pins must fit the shipped build identity and keep Git selection distinct from package switches. */
+export function assertGitUpdateOptions(opts: {
+  sha?: string;
+  channel?: UpdateChannel | null;
+}): void {
+  if (opts.sha === undefined) {
+    return;
+  }
+  if (opts.sha.length === 64 && isFullGitObjectId(opts.sha)) {
+    throw new Error(
+      "This build supports SHA-1 commit pins only. Use a SHA-1 checkout or a package install.",
+    );
+  }
+  if (opts.sha.length !== 40 || !isFullGitObjectId(opts.sha)) {
+    throw new Error("--sha requires a full 40-character hexadecimal SHA-1 commit ID.");
+  }
+  if (resolveTargetKind("git", opts.channel ?? undefined) === "package") {
+    throw new Error(
+      "--sha cannot be combined with an explicit package channel. Omit --channel or select --channel dev for a Git commit.",
+    );
+  }
 }
 
 /** A replay may have the same contents as the serving build but a new commit timestamp. */
@@ -248,15 +280,24 @@ export async function resolveTarget(params: {
     throw new Error("unsupported_git_channel");
   }
   const deadline = Date.now() + timeoutMs;
-  const checkout = params.tag
-    ? await resolveGitReleaseCheckout(params.checkout, params.checkout, timeoutMs)
-    : params.checkout;
-  const runCommand: RunStepOptions["runCommand"] = (argv, options) =>
-    runCommandWithTimeout(argv, {
-      ...options,
-      timeoutMs: Math.min(options.timeoutMs ?? timeoutMs, Math.max(1, deadline - Date.now())),
-      killProcessTree: true,
-    });
+  let checkout = params.checkout;
+  const runCommand: RunStepOptions["runCommand"] = (argv, options) => {
+    const operation = retryableGitNetworkOperation(argv.slice(1));
+    return withGitNetworkRetry(
+      operation,
+      {
+        timeoutMs: Math.min(options.timeoutMs ?? timeoutMs, Math.max(1, deadline - Date.now())),
+        retryDelaysMs: operation === "fetch" ? UPDATE_GIT_RETRY_DELAYS_MS : undefined,
+        signal: resolveCommandProcessSignal(options.signal),
+      },
+      (attemptTimeoutMs) =>
+        runCommandWithTimeout(argv, {
+          ...options,
+          timeoutMs: attemptTimeoutMs,
+          killProcessTree: true,
+        }),
+    );
+  };
   const git = async (args: string[], allowMissing = false) => {
     const result = await runCommand(gitCommandArgv(checkout, args), {});
     if (result.termination === "exit" && !result.killed && !result.signal) {
@@ -299,16 +340,31 @@ export async function resolveTarget(params: {
           : "Git target fetch failed."),
     );
   }
+  checkout = fetched.releaseRoot ?? checkout;
   const explicit = params.sha ?? fetched.releaseRevision;
+  const release =
+    !explicit && params.channel !== "dev" && fetched.releaseRemote
+      ? await readGitRemoteChannelTarget({
+          root: checkout,
+          remote: fetched.releaseRemote,
+          channel: params.channel,
+          runCommand,
+          timeoutMs: Math.max(1, deadline - Date.now()),
+        })
+      : undefined;
   const ref =
     explicit ??
     (params.channel === "dev"
       ? (fetched.devSource?.revision ?? fetched.devSource?.mergeRef)
-      : selectChannelTag((await git(["tag", "--list", "v*"])).split("\n"), params.channel));
+      : release?.sha);
   if (!ref) {
-    throw new Error("No Git release is available for this channel.");
+    throw new Error(
+      params.channel === "dev"
+        ? "No Git development target is available. Configure a tracking branch or select a known commit with openclaw update --sha."
+        : "No Git release is available for this channel. Check that the configured release remote publishes a matching release tag, or select a known commit with openclaw update --sha.",
+    );
   }
-  const upstream = await git(["rev-parse", "--verify", `${ref}^{commit}`]);
+  const upstream = release?.sha ?? (await git(["rev-parse", "--verify", `${ref}^{commit}`]));
   const resolveLocalDevRevision = async (): Promise<{ sha: string; replayedRoot?: string }> => {
     // A linked or private checkout's HEAD is not the operator's dev branch.
     const main = await git(

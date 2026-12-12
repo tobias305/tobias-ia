@@ -3,10 +3,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import * as gitExec from "../../infra/git-exec.js";
+import { createCommandResult } from "../../test-utils/process-result.js";
+import * as installationIdentity from "../../update/installation-identity.js";
+import { resolvePrefix, switchLink } from "../../update/store.js";
 import * as shared from "./shared.js";
 import { cleanupUpdateCommandTest } from "./update-command-cleanup.test-support.js";
+import { inspectGitDryRunTargetSchemaVersions } from "./update-command-git.js";
 import { prepareUpdateCommand } from "./update-command-run.js";
 import { resolveUpdateCommandTarget } from "./update-command-target.js";
+
+vi.mock("../../version.js", async (original) => ({
+  ...(await original<typeof import("../../version.js")>()),
+  VERSION: "2026.9.1",
+}));
 
 const dirs = useAutoCleanupTempDirTracker(afterEach);
 afterEach(cleanupUpdateCommandTest);
@@ -30,6 +40,9 @@ it("keeps Doctor's source update on dev while preserving saved extended-stable p
   vi.stubEnv("OPENCLAW_UPDATE_POST_CORE", undefined);
   vi.stubEnv("OPENCLAW_UPDATE_DEV_TARGET_REF", "invalid\nref");
   vi.spyOn(shared, "resolveUpdateRoot").mockResolvedValue(path.join(home, "other-install"));
+  const observe = vi
+    .spyOn(installationIdentity, "readGitUpdateInstallation")
+    .mockRejectedValue(new Error("Source updates keep their explicit checkout"));
   const opts = { sourceUpdate: { root }, timeout: "1200", dryRun: true };
   const prepared = await prepareUpdateCommand(opts);
   expect(prepared).toMatchObject({
@@ -57,6 +70,222 @@ it("keeps Doctor's source update on dev while preserving saved extended-stable p
     switchToPackage: false,
     devTarget: undefined,
   });
+  expect(observe).not.toHaveBeenCalled();
   expect(fs.readFileSync(configPath, "utf8")).toBe(config);
   expect(fs.existsSync(path.join(home, "state"))).toBe(false);
 });
+
+it.each([
+  { channel: "stable", ownerVersion: undefined },
+  { channel: "beta", ownerVersion: undefined },
+  { channel: "dev", ownerVersion: undefined },
+  { channel: "stable", ownerVersion: "2026.9.1" },
+  { channel: "beta", ownerVersion: "2026.9.2-beta.1" },
+  { channel: "stable", ownerVersion: null },
+  { channel: "stable", ownerVersion: null, selected: true },
+  { channel: "dev", ownerVersion: "2026.9.1" },
+] as const)(
+  "infers configless $channel from the serving Git installation (version=$ownerVersion)",
+  async (scenario) => {
+    const { channel, ownerVersion } = scenario;
+    const selected = "selected" in scenario;
+    const home = dirs.make("git-channel-target-");
+    const root = path.join(home, "source");
+    const runGit = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
+    fs.mkdirSync(root);
+    runGit("init", "--quiet", "--initial-branch=main");
+    runGit("config", "user.name", "OpenClaw Test");
+    runGit("config", "user.email", "test@openclaw.invalid");
+    fs.writeFileSync(path.join(root, "package.json"), '{"name":"openclaw","version":"2026.9.1"}');
+    runGit("add", "package.json");
+    runGit("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
+    let servingRoot = root;
+    if (channel !== "dev") {
+      runGit("tag", channel === "beta" ? "v2026.9.2-beta.1" : "v2026.9.1");
+      runGit("checkout", "--detach");
+    }
+    if (ownerVersion !== undefined) {
+      servingRoot = selected
+        ? path.join(home, "state", "git-install", "releases", "selected", "openclaw")
+        : path.join(home, "serving");
+      fs.mkdirSync(path.dirname(servingRoot), { recursive: true });
+      runGit("worktree", "add", "--detach", servingRoot);
+      if (channel === "dev") {
+        runGit("branch", "serving-dev");
+        runGit("config", "extensions.worktreeConfig", "true");
+        const ownerGit = (...args: string[]) => execFileSync("git", ["-C", servingRoot, ...args]);
+        ownerGit("config", "--worktree", "branch.main.remote", ".");
+        ownerGit("config", "--worktree", "branch.main.merge", "refs/heads/serving-dev");
+      }
+      runGit("checkout", "main");
+      fs.writeFileSync(path.join(root, "package.json"), '{"name":"openclaw","version":"2026.9.3"}');
+      runGit("add", "package.json");
+      runGit("-c", "commit.gpgsign=false", "commit", "-m", "unserved source");
+      if (channel === "dev") {
+        runGit("config", "--worktree", "branch.main.remote", ".");
+        runGit("config", "--worktree", "branch.main.merge", "refs/heads/main");
+      }
+    }
+    vi.spyOn(installationIdentity, "readGitUpdateInstallation").mockResolvedValue(
+      ownerVersion === undefined ? undefined : { root: servingRoot, version: ownerVersion },
+    );
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("OPENCLAW_STATE_DIR", path.join(home, "state"));
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(home, "openclaw.json"));
+    vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", undefined);
+    vi.stubEnv("OPENCLAW_UPDATE_RUN_HANDOFF", undefined);
+    vi.stubEnv("OPENCLAW_UPDATE_POST_CORE", undefined);
+    vi.stubEnv("OPENCLAW_SUPERVISOR_MODE", undefined);
+    vi.spyOn(shared, "resolveUpdateRoot").mockResolvedValue(root);
+    if (selected) {
+      await switchLink(path.relative(resolvePrefix(), servingRoot));
+    }
+    const opts = { dryRun: true };
+    const prepared = await prepareUpdateCommand(opts);
+    const indexPath = path.join(root, ".git", "index");
+    const index = fs.readFileSync(indexPath);
+    const stale = new Date(1_234_567_890_000);
+    fs.utimesSync(path.join(root, "package.json"), stale, stale);
+    const target = await resolveUpdateCommandTarget(
+      opts,
+      { triageTarget: { env: process.env } },
+      undefined,
+      prepared,
+      {
+        enter: async () => {
+          throw new Error("Preview cannot enter mutable execution");
+        },
+      },
+      5_000,
+    );
+    expect(target).toMatchObject({
+      root,
+      channel,
+      storedChannel: null,
+      updateInstallKind: "git",
+    });
+    if (ownerVersion !== undefined) {
+      expect(target).toHaveProperty("gitUpdateInstallation", {
+        root: servingRoot,
+        version: ownerVersion,
+      });
+    }
+    expect(target?.selectedGitVersion).toBe(selected ? "2026.9.1" : undefined);
+    if (ownerVersion !== undefined && channel === "dev") {
+      await expect(
+        inspectGitDryRunTargetSchemaVersions({ root: target!.root, channel, timeoutMs: 5000 }),
+      ).resolves.toMatchObject({
+        sha: execFileSync("git", ["-C", root, "rev-parse", "HEAD"], {
+          encoding: "utf8",
+        }).trim(),
+        version: "2026.9.3",
+      });
+    }
+    expect(fs.readFileSync(indexPath)).toEqual(index);
+    expect(fs.existsSync(path.join(home, "state"))).toBe(selected);
+  },
+);
+
+it.each(["stable", "beta"] as const)(
+  "refuses a Git SHA with explicit package channel %s before discovery",
+  async (channel) => {
+    const discover = vi
+      .spyOn(shared, "resolveUpdateRoot")
+      .mockRejectedValue(new Error("discovery"));
+    for (const dryRun of [true, false]) {
+      await expect(prepareUpdateCommand({ sha: "a".repeat(40), channel, dryRun })).rejects.toThrow(
+        "--sha cannot be combined",
+      );
+    }
+    expect(discover).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["main", "a".repeat(7), "a".repeat(41), "a".repeat(64), "a".repeat(65)])(
+  "refuses non-exact --sha %s before installation admission",
+  async (sha) => {
+    const discover = vi
+      .spyOn(shared, "resolveUpdateRoot")
+      .mockRejectedValue(new Error("installation admission"));
+    for (const dryRun of [false, true]) {
+      await expect(prepareUpdateCommand({ sha, dryRun, restart: false })).rejects.toThrow(
+        /40-character|SHA-1/u,
+      );
+    }
+    expect(discover).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["a".repeat(40), "A".repeat(40)])(
+  "admits full --sha %s before inspecting its installation",
+  async (sha) => {
+    const discover = vi
+      .spyOn(shared, "resolveUpdateRoot")
+      .mockRejectedValue(new Error("installation admission"));
+    await expect(prepareUpdateCommand({ sha, dryRun: true })).rejects.toThrow(
+      "installation admission",
+    );
+    expect(discover).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["sha1", "sha256"] as const)(
+  "requires the full commit for a %s checkout before preview or update admission",
+  async (format) => {
+    const home = dirs.make("git-full-pin-");
+    const root = path.join(home, "source");
+    fs.mkdirSync(root);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "--quiet", "--initial-branch=main", `--object-format=${format}`);
+    git("config", "user.name", "OpenClaw Test");
+    git("config", "user.email", "test@openclaw.invalid");
+    fs.writeFileSync(path.join(root, "package.json"), '{"name":"openclaw","version":"2026.9.1"}');
+    git("add", "package.json");
+    git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
+    const sha = git("rev-parse", "HEAD");
+    const mismatched = format === "sha256" ? sha.slice(0, 40) : sha + "a".repeat(24);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("OPENCLAW_STATE_DIR", path.join(home, "state"));
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(home, "openclaw.json"));
+    vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", undefined);
+    vi.stubEnv("OPENCLAW_UPDATE_RUN_HANDOFF", undefined);
+    vi.stubEnv("OPENCLAW_UPDATE_POST_CORE", undefined);
+    vi.stubEnv("OPENCLAW_SUPERVISOR_MODE", undefined);
+    vi.spyOn(shared, "resolveUpdateRoot").mockResolvedValue(root);
+    for (const dryRun of [true, false]) {
+      await expect(
+        prepareUpdateCommand({ sha: mismatched, dryRun, restart: false }),
+      ).rejects.toThrow("SHA-1");
+      expect(fs.existsSync(path.join(home, "state"))).toBe(false);
+    }
+    if (format === "sha256") {
+      await expect(prepareUpdateCommand({ sha, dryRun: true, restart: false })).rejects.toThrow(
+        "SHA-1 checkout",
+      );
+    } else {
+      await expect(
+        prepareUpdateCommand({ sha, dryRun: true, restart: false }),
+      ).resolves.toMatchObject({
+        discoveredRoot: root,
+        installKind: "git",
+      });
+    }
+    expect(fs.existsSync(path.join(home, "state"))).toBe(false);
+    if (format === "sha256") {
+      const execute = gitExec.executeGitCommand;
+      vi.spyOn(gitExec, "executeGitCommand").mockImplementation((commandRoot, args, options) =>
+        args.includes("--show-object-format")
+          ? Promise.resolve({
+              ...createCommandResult({ stdout: "unknown-format\n" }),
+              timeoutMs: options?.timeoutMs ?? 5000,
+            })
+          : execute(commandRoot, args, options),
+      );
+      await expect(prepareUpdateCommand({ sha: mismatched, dryRun: true })).rejects.toThrow(
+        "Could not determine the Git object format",
+      );
+      expect(fs.existsSync(path.join(home, "state"))).toBe(false);
+    }
+  },
+);

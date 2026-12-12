@@ -1,0 +1,381 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { selectChannelTag } from "../infra/update-runner-git-target.js";
+import * as processExec from "../process/exec.js";
+import { createCommandResult } from "../test-utils/process-result.js";
+import { resolveTarget } from "./target.js";
+
+const exec = promisify(execFile);
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+it.each([
+  ["stable", ["v2026.6.32-1", "v2026.6.33", "v2026.7.1-alpha.1"], "v2026.6.32-1"],
+  ["beta", ["v2026.5.2", "v2026.5.3.beta.2", "v2026.5.3-beta.1"], "v2026.5.3.beta.2"],
+  ["beta", ["v2026.5.3-beta.1", "v2026.5.4"], "v2026.5.4"],
+  ["stable", ["v1.2.3", "v1.2.3.beta.1"], "v1.2.3"],
+  ["beta", ["v2026.9.6-1", "v2026.9.6.beta.2"], "v2026.9.6-1"],
+  ["beta", ["v2026.9.6.beta.2", "v2026.9.6-1"], "v2026.9.6-1"],
+  ["stable", ["v2026.9.6", "v2026.9.6-1"], "v2026.9.6-1"],
+  ["beta", ["v2026.9.6", "v2026.9.6-1", "v2026.9.6-beta.2"], "v2026.9.6-1"],
+] as const)("preserves %s release eligibility for %j", (channel, tags, expected) => {
+  expect(selectChannelTag(tags, channel)).toBe(expected);
+});
+
+it.each(["stable", "beta"] as const)(
+  "selects corrections for every mixed-tag ordering on %s",
+  (channel) => {
+    const tags = ["v2026.9.6", "v2026.9.6+build", "v2026.9.6-beta.foo", "v2026.9.6-1"];
+    const permutations = (values: string[]): string[][] =>
+      values.length === 0
+        ? [[]]
+        : values.flatMap((value, index) =>
+            permutations(values.filter((_, i) => i !== index)).map((rest) => [value].concat(rest)),
+          );
+    for (const ordering of permutations(tags)) {
+      expect(selectChannelTag(ordering, channel)).toBe("v2026.9.6-1");
+    }
+  },
+);
+
+it.each([
+  ["stable", "sha1"],
+  ["beta", "sha1"],
+  ["stable", "sha256"],
+] as const)(
+  "selects the advertised %s release without retiring local tags (%s)",
+  async (channel, objectFormat) => {
+    const base = tempDirs.make("openclaw-release-target-");
+    const source = path.join(base, "source");
+    const checkout = path.join(base, "checkout");
+    const unrelated = path.join(base, "unrelated");
+    const git = async (cwd: string, ...args: string[]) =>
+      (
+        await exec("git", [
+          "-c",
+          `core.hooksPath=${path.join(base, "no-hooks")}`,
+          "-c",
+          "commit.gpgsign=false",
+          "-c",
+          "tag.gpgsign=false",
+          "-C",
+          cwd,
+          ...args,
+        ])
+      ).stdout.trim();
+    const initialize = async (root: string) => {
+      await git(
+        base,
+        "init",
+        "--template=",
+        "--initial-branch=main",
+        `--object-format=${objectFormat}`,
+        root,
+      );
+      await git(root, "config", "user.name", "OpenClaw Test");
+      await git(root, "config", "user.email", "test@openclaw.invalid");
+    };
+    const commit = async (root: string, version: string) => {
+      await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ version }));
+      await git(root, "add", "package.json");
+      await git(root, "commit", "-m", version);
+      return git(root, "rev-parse", "HEAD");
+    };
+
+    await initialize(source);
+    const original = await commit(source, "2026.9.1");
+    for (const tag of ["v", "vtest", "vnext-dev.notes\u00a0archive", "v0-archive\u2028mirror"]) {
+      await git(source, "tag", tag);
+    }
+    await git(source, "tag", "v2026.9.1");
+    await commit(source, "2026.9.2");
+    await git(source, "tag", "-a", "v2026.9.2", "-m", "stable release");
+    const stable = await commit(source, "2026.9.2-1");
+    await git(source, "tag", "-a", "v2026.9.2-1", "-m", "stable correction");
+    const beta = await commit(source, "2026.9.3-beta.1");
+    await git(source, "tag", "-a", "v2026.9.3-beta.1", "-m", "beta release");
+    await git(source, "tag", "v2098.1.1", original);
+    await git(base, "clone", "--template=", "--origin", "upstream", source, checkout);
+    // Both a withdrawn release and an operator-only tag stay in the local namespace.
+    await git(source, "tag", "-d", "v2098.1.1");
+    await git(checkout, "tag", "v2099.1.1", original);
+    await initialize(unrelated);
+    await commit(unrelated, "2100.1.1");
+    await git(unrelated, "tag", "v2100.1.1");
+    await git(checkout, "remote", "add", "origin", unrelated);
+
+    const selected = await resolveTarget({ kind: "git", checkout, channel });
+    expect(selected).toMatchObject({
+      kind: "git",
+      sha: channel === "stable" ? stable : beta,
+      version: channel === "stable" ? "2026.9.2-1" : "2026.9.3-beta.1",
+    });
+    for (const tag of ["v2098.1.1", "v2099.1.1"]) {
+      expect(await git(checkout, "rev-parse", `${tag}^{commit}`)).toBe(original);
+    }
+    // Explicit local targets retain their meaning; only implicit release selection changes.
+    expect(await resolveTarget({ kind: "git", checkout, channel, sha: original })).toMatchObject({
+      sha: original,
+      version: "2026.9.1",
+    });
+    expect(await resolveTarget({ kind: "git", checkout, channel: "dev" })).toMatchObject({
+      sha: beta,
+      version: "2026.9.3-beta.1",
+    });
+    await git(source, "tag", "v9999.1.1", `${original}^{tree}`);
+    await expect(resolveTarget({ kind: "git", checkout, channel })).rejects.toThrow(
+      "does not point to a commit",
+    );
+    await git(source, "tag", "-d", "v9999.1.1");
+    const actualRun = processExec.runCommandWithTimeout;
+    let advertisements = 0;
+    const transient = vi
+      .spyOn(processExec, "runCommandWithTimeout")
+      .mockImplementation((argv, options) => {
+        if (argv.includes("ls-remote") && ++advertisements === 1) {
+          return Promise.resolve(createCommandResult({ code: 128, stderr: "connection reset" }));
+        }
+        return actualRun(argv, options);
+      });
+    try {
+      expect(
+        await resolveTarget({ kind: "git", checkout, channel, timeoutMs: 5_000 }),
+      ).toMatchObject({
+        sha: channel === "stable" ? stable : beta,
+      });
+      expect(advertisements).toBe(2);
+    } finally {
+      transient.mockRestore();
+    }
+    advertisements = 0;
+    const remoteFailure = vi
+      .spyOn(processExec, "runCommandWithTimeout")
+      .mockImplementation((argv, options) => {
+        if (argv.includes("ls-remote")) {
+          advertisements += 1;
+          return Promise.resolve(
+            createCommandResult({ code: 128, stderr: "repository not found" }),
+          );
+        }
+        return actualRun(argv, options);
+      });
+    try {
+      await expect(resolveTarget({ kind: "git", checkout, channel })).rejects.toMatchObject({
+        reason: "git-target-lookup-failed",
+      });
+      expect(advertisements).toBe(1);
+    } finally {
+      remoteFailure.mockRestore();
+    }
+    const pinned = await commit(source, "2026.9.4");
+    await git(unrelated, "branch", "retained", "HEAD");
+    await git(checkout, "fetch", "--no-tags", "origin");
+    await git(unrelated, "branch", "-D", "retained");
+    await git(checkout, "config", "fetch.prune", "true");
+    await git(checkout, "config", "fetch.pruneTags", "true");
+    await git(checkout, "config", "--add", "remote.upstream.fetch", "^refs/heads/private/*");
+    await fs.appendFile(
+      path.join(checkout, ".git", "config"),
+      '[remote "upstream"]\n' +
+        Array.from(
+          { length: 250 },
+          (_, index) => `\tfetch = ^refs/heads/excluded-long-name-${index}\n`,
+        ).join(""),
+    );
+    expect(
+      (await git(checkout, "config", "--null", "--get-all", "remote.upstream.fetch")).length,
+    ).toBeGreaterThan(8000);
+    const protectedRefs = await git(checkout, "show-ref");
+    const fetchHeadPath = path.join(checkout, ".git", "FETCH_HEAD");
+    const fetchHead = await fs.readFile(fetchHeadPath, "utf8");
+    const configPath = path.join(checkout, ".git", "config");
+    const config = await fs.readFile(configPath, "utf8");
+    await expect(
+      resolveTarget({ kind: "git", checkout, channel: "dev", sha: pinned }),
+    ).resolves.toMatchObject({ sha: pinned, version: "2026.9.4" });
+    expect(await git(checkout, "show-ref")).toBe(protectedRefs);
+    expect(await fs.readFile(fetchHeadPath, "utf8")).toBe(fetchHead);
+    expect(await fs.readFile(configPath, "utf8")).toBe(config);
+    const historical = await commit(source, "2026.9.5");
+    await git(source, "branch", "private/retained", original);
+    await commit(source, "2026.9.6");
+    // The wanted head precedes a tag advertisement larger than the diagnostic log tail.
+    const seeded = await actualRun(["git", "-C", source, "update-ref", "--stdin"], {
+      timeoutMs: 5_000,
+      input:
+        Array.from(
+          { length: 250 },
+          (_, index) => `update refs/heads/advertised-long-branch-${index} ${original}`,
+        ).join("\n") + "\n",
+    });
+    expect(seeded.code).toBe(0);
+    expect((await git(source, "ls-remote", source)).length).toBeGreaterThan(8000);
+    const attemptedSources: string[] = [];
+    const strictServer = vi
+      .spyOn(processExec, "runCommandWithTimeout")
+      .mockImplementation((argv, options) => {
+        if (argv.includes("ls-remote") && argv.at(-1) === "upstream") {
+          return Promise.resolve(
+            createCommandResult({
+              code: 0,
+              stdout: "",
+              outputLimitExceeded: true,
+            }),
+          );
+        }
+        if (argv.includes("fetch")) {
+          const input = typeof options === "object" ? options.input : undefined;
+          const requested = input ? String(input).trim().split("\n") : argv;
+          attemptedSources.push(...requested);
+          expect(argv).toContain("--stdin");
+          expect(argv).toHaveLength(13);
+          expect(input).toMatch(/\n$/u);
+          if (requested.includes(historical)) {
+            return Promise.resolve(
+              createCommandResult({
+                code: 1,
+                stderr: "Server does not allow request for unadvertised object",
+              }),
+            );
+          }
+        }
+        return actualRun(argv, options);
+      });
+    try {
+      await expect(
+        resolveTarget({ kind: "git", checkout, channel: "dev", sha: historical }),
+      ).resolves.toMatchObject({ sha: historical, version: "2026.9.5" });
+      expect(attemptedSources).toContain("refs/heads/main");
+      expect(attemptedSources).not.toContain("refs/heads/private/retained");
+    } finally {
+      strictServer.mockRestore();
+    }
+    expect(await git(checkout, "show-ref")).toBe(protectedRefs);
+    expect(await fs.readFile(fetchHeadPath, "utf8")).toBe(fetchHead);
+    expect(await fs.readFile(configPath, "utf8")).toBe(config);
+    const secondary = await commit(unrelated, "2100.1.2");
+    await expect(
+      resolveTarget({ kind: "git", checkout, channel: "dev", sha: secondary }),
+    ).resolves.toMatchObject({ sha: secondary, version: "2100.1.2" });
+    expect(await git(checkout, "show-ref")).toBe(protectedRefs);
+    expect(await fs.readFile(fetchHeadPath, "utf8")).toBe(fetchHead);
+    expect(await fs.readFile(configPath, "utf8")).toBe(config);
+    const missing = "0".repeat(pinned.length);
+    const cappedSources: string[] = [];
+    const outputLimit = vi
+      .spyOn(processExec, "runCommandWithTimeout")
+      .mockImplementation((argv, options) => {
+        if (argv.includes("ls-remote")) {
+          expect(options).toMatchObject({ terminateOnOutputLimit: true });
+          return Promise.resolve(
+            createCommandResult({
+              code: 0,
+              stdout: `${historical}\trefs/heads/main\n`,
+              outputLimitExceeded: true,
+            }),
+          );
+        }
+        if (argv.includes("fetch")) {
+          const input = typeof options === "object" ? options.input : undefined;
+          cappedSources.push(...(input ? String(input).trim().split("\n") : argv));
+        }
+        return actualRun(argv, options);
+      });
+    try {
+      await expect(
+        resolveTarget({ kind: "git", checkout, channel: "dev", sha: missing }),
+      ).rejects.toThrow();
+      expect(cappedSources).not.toContain("refs/heads/main");
+    } finally {
+      outputLimit.mockRestore();
+    }
+    await expect(
+      resolveTarget({ kind: "git", checkout, channel: "dev", sha: missing }),
+    ).rejects.toThrow();
+    expect(await git(checkout, "show-ref")).toBe(protectedRefs);
+    expect(await fs.readFile(fetchHeadPath, "utf8")).toBe(fetchHead);
+    expect(await fs.readFile(configPath, "utf8")).toBe(config);
+
+    await git(source, "tag", "-d", "v2026.9.1", "v2026.9.2", "v2026.9.2-1", "v2026.9.3-beta.1");
+    await expect(resolveTarget({ kind: "git", checkout, channel })).rejects.toThrow(
+      "No Git release is available for this channel.",
+    );
+    const tagObject = await git(checkout, "rev-parse", "refs/tags/v2026.9.2-1");
+    await git(checkout, "remote", "remove", "upstream");
+    await git(checkout, "remote", "remove", "origin");
+    await expect(
+      resolveTarget({ kind: "git", checkout, channel: "dev", sha: tagObject }),
+    ).resolves.toMatchObject({ sha: stable, version: "2026.9.2-1" });
+    await expect(resolveTarget({ kind: "git", checkout, channel: "dev" })).rejects.toThrow(
+      "Configure a tracking branch",
+    );
+  },
+);
+
+it("fetches a configured object source when a server refuses its unadvertised ancestor", async () => {
+  const base = tempDirs.make("openclaw-object-source-");
+  const source = path.join(base, "source");
+  const checkout = path.join(base, "checkout");
+  const git = async (root: string, ...args: string[]) =>
+    (await exec("git", ["-c", "commit.gpgsign=false", "-C", root, ...args])).stdout.trim();
+  await git(base, "init", "--template=", "--initial-branch=main", source);
+  await git(source, "config", "user.name", "OpenClaw Test");
+  await git(source, "config", "user.email", "test@openclaw.invalid");
+  const commit = async (version: string) => {
+    await fs.writeFile(path.join(source, "package.json"), JSON.stringify({ version }));
+    await git(source, "add", "package.json");
+    await git(source, "commit", "-m", version);
+    return git(source, "rev-parse", "HEAD");
+  };
+  await commit("2026.9.1");
+  await git(base, "clone", "--template=", source, checkout);
+  await git(checkout, "fetch", "origin");
+  const ancestor = await commit("2026.9.2");
+  const tip = await commit("2026.9.3");
+  await git(checkout, "config", "remote.origin.fetch", `+${tip}:refs/status/main`);
+  await git(checkout, "config", "--add", "remote.origin.fetch", "^refs/heads/main");
+  const refs = await git(checkout, "show-ref");
+  const config = await fs.readFile(path.join(checkout, ".git", "config"), "utf8");
+  const fetchHead = await fs.readFile(path.join(checkout, ".git", "FETCH_HEAD"), "utf8");
+  const actual = processExec.runCommandWithTimeout;
+  const attempted: string[] = [];
+  const command = vi
+    .spyOn(processExec, "runCommandWithTimeout")
+    .mockImplementation((argv, options) => {
+      const input = typeof options === "object" ? options.input : undefined;
+      if (argv.includes("fetch") && input) {
+        attempted.push(String(input).trim());
+        if (String(input).trim() === ancestor) {
+          return Promise.resolve(
+            createCommandResult({
+              code: 1,
+              stderr: "Server does not allow request for unadvertised object",
+            }),
+          );
+        }
+      }
+      return actual(argv, options);
+    });
+  try {
+    await expect(
+      resolveTarget({ kind: "git", checkout, channel: "dev", sha: ancestor }),
+    ).resolves.toMatchObject({ sha: ancestor, version: "2026.9.2" });
+    expect(attempted).toEqual([ancestor, tip]);
+    expect(await git(checkout, "show-ref")).toBe(refs);
+    expect(await fs.readFile(path.join(checkout, ".git", "config"), "utf8")).toBe(config);
+    expect(await fs.readFile(path.join(checkout, ".git", "FETCH_HEAD"), "utf8")).toBe(fetchHead);
+  } finally {
+    command.mockRestore();
+  }
+});
+
+it("guides a missing development target toward tracking or an explicit commit", async () => {
+  const root = tempDirs.make("openclaw-no-dev-target-");
+  await exec("git", ["init", "--quiet", "--initial-branch=main", root]);
+  await expect(resolveTarget({ kind: "git", checkout: root, channel: "dev" })).rejects.toThrow(
+    "Configure a tracking branch",
+  );
+});

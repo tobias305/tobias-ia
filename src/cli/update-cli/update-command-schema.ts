@@ -27,6 +27,7 @@ import type { UpdateFailureFact } from "../../infra/update-failure-facts.js";
 import { canResolveRegistryVersionForPackageTarget } from "../../infra/update-global.js";
 import { getUpdateRun, recordUpdateRunPhase } from "../../infra/update-run-ledger.js";
 import { prepareGitCandidateNodeRuntime } from "../../infra/update-runner-git-node-preflight.js";
+import { getImplicitGitDowngrade } from "../../infra/update-runner-git-target.js";
 import { defaultRuntime } from "../../runtime.js";
 import type { UpdateRecoveryStep } from "../../shared/update-outcome.js";
 import { UPDATE_GLOBAL_PERMISSION_REASON } from "../../shared/update-outcome.js";
@@ -36,8 +37,7 @@ import {
   type OpenClawSchemaVersions,
 } from "../../state/openclaw-schema-versions.js";
 import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
-import { gitPinDowngradeRisk, readGitPinInstallation } from "../../update/installation-identity.js";
-import { VERSION } from "../../version.js";
+import { gitPinDowngradeRisk } from "../../update/installation-identity.js";
 import { formatCliCommand } from "../command-format.js";
 import { formatGatewayServiceRootRedirect } from "../daemon-cli/shared.js";
 import { printResult } from "./progress.js";
@@ -78,6 +78,7 @@ export async function previewUpdateCommand(params: {
     Awaited<ReturnType<typeof prepareUpdateCommand>>,
     | "shouldRestart"
     | "installKind"
+    | "discoveredRoot"
     | "requestedChannel"
     | "controlPlaneUpdateSentinelMeta"
     | "packageActivationNotes"
@@ -105,6 +106,37 @@ export async function previewUpdateCommand(params: {
         prepared.controlPlaneUpdateSentinelMeta?.completionOwner === "gateway-restart" || undefined,
     }));
   if (preflight) {
+    const canReadHistory = !params.malformedConfig && Boolean(getScopedDatabaseEngineSelection());
+    const run = canReadHistory ? getUpdateRun(params.runId, { env: opts.run?.env }) : undefined;
+    const currentVersion = target.gitUpdateInstallation
+      ? target.gitUpdateInstallation.version
+      : (run?.before?.version ?? target.currentVersion);
+    const gitTarget = preflight.gitTarget;
+    const gitDowngrade =
+      target.updateInstallKind === "git" && gitTarget?.version
+        ? getImplicitGitDowngrade({
+            channel: target.channel,
+            explicit: Boolean(opts.sha || preflight.releaseTag),
+            currentVersion,
+            selectedVersion: target.selectedGitVersion,
+            target: { version: gitTarget.version, sha: gitTarget.sha },
+          })
+        : undefined;
+    if (gitDowngrade) {
+      preflight.preflightFailures.push({
+        reason: gitDowngrade.reason,
+        message: gitDowngrade.message,
+      });
+      preflight.preflightNotes.push(`Would refuse update: ${gitDowngrade.message}`);
+    }
+    // Implicit dev may replay local commits or choose another candidate after build validation.
+    const targetVersion =
+      target.updateInstallKind === "git" &&
+      target.channel === "dev" &&
+      !opts.sha &&
+      !preflight.releaseTag
+        ? null
+        : (gitTarget?.version ?? target.targetVersion);
     preflight.preflightNotes.push(...(prepared.packageActivationNotes ?? []));
     if (prepared.nodeSecurityWarning) {
       preflight.preflightNotes.push(`SECURITY WARNING: ${prepared.nodeSecurityWarning}`);
@@ -150,9 +182,15 @@ export async function previewUpdateCommand(params: {
       );
     } else if (target.updateInstallKind === "git") {
       actions.push(
-        preflight.releaseTag
-          ? `Select Git release ${preflight.releaseTag}`
-          : `Run git update flow on channel ${target.channel} (fetch/rebase/build/doctor)`,
+        opts.sha
+          ? gitTarget?.sha
+            ? `Prepare Git release at commit ${gitTarget.sha} (build/doctor)`
+            : "Resolve the requested Git commit before preparing the release"
+          : preflight.releaseTag
+            ? `Select Git release ${preflight.releaseTag}`
+            : gitDowngrade
+              ? "Keep the serving Git release; select an explicit commit to downgrade"
+              : `Run git update flow on channel ${target.channel} (fetch/rebase/build/doctor)`,
       );
     } else if (currentRelease) {
       actions.push(
@@ -171,18 +209,20 @@ export async function previewUpdateCommand(params: {
         `Run global package manager update with spec ${target.packageInstallSpec ?? target.tag}`,
       );
     }
-    if (!currentRelease) {
+    if (!currentRelease && !gitDowngrade) {
       actions.push(
         "Run plugin update sync after core update",
         "Refresh shell completion cache (if needed)",
       );
     }
-    const restartAction = currentRelease
-      ? "Restart the running Gateway only if plugins change"
-      : "Restart gateway service and run doctor checks";
-    actions.push(
-      prepared.shouldRestart ? restartAction : "Skip restart (because --no-restart is set)",
-    );
+    if (!gitDowngrade) {
+      const restartAction = currentRelease
+        ? "Restart the running Gateway only if plugins change"
+        : "Restart gateway service and run doctor checks";
+      actions.push(
+        prepared.shouldRestart ? restartAction : "Skip restart (because --no-restart is set)",
+      );
+    }
 
     const notes: string[] = [...(preflight.preflightNotes ?? [])];
     if (opts.tag && target.updateInstallKind === "git" && !preflight.releaseTag) {
@@ -191,7 +231,7 @@ export async function previewUpdateCommand(params: {
     if (target.fallbackToLatest) {
       notes.push("Beta channel resolves to latest for this run (fallback).");
     }
-    if (target.managedServiceRoot) {
+    if (target.managedServiceRoot && !gitDowngrade) {
       actions.push(
         `Rebind the managed Gateway from ${target.managedServiceRoot} to ${target.root} after verification.`,
       );
@@ -211,21 +251,12 @@ export async function previewUpdateCommand(params: {
       );
     }
 
-    const canReadHistory = !params.malformedConfig && Boolean(getScopedDatabaseEngineSelection());
-    const run = canReadHistory ? getUpdateRun(params.runId, { env: opts.run?.env }) : undefined;
-    const serving = preflight.releaseTag
-      ? await readGitPinInstallation(target.root, opts.run?.env)
-      : null;
-    const currentVersion = preflight.releaseTag
-      ? serving
-        ? serving.version
-        : VERSION
-      : (run?.before?.version ?? target.currentVersion);
-    const targetVersion = preflight.releaseVersion ?? target.targetVersion;
     const targetVersionReason = targetVersion
       ? undefined
       : target.updateInstallKind === "git"
-        ? "Git dry-runs do not select a build-tested target version."
+        ? gitTarget?.sha && !gitTarget.version
+          ? "The selected Git commit has no readable package version."
+          : "Git dry-runs do not select a build-tested target version."
         : canResolveRegistryVersionForPackageTarget(target.packageInstallSpec ?? target.tag)
           ? "The package target version could not be resolved."
           : "The package artifact is not staged during a dry-run.";
@@ -246,10 +277,14 @@ export async function previewUpdateCommand(params: {
       tag: target.packageInstallSpec ?? target.tag,
       currentVersion,
       targetVersion,
+      ...(opts.sha && gitTarget?.sha ? { targetSha: gitTarget.sha } : {}),
       ...(targetVersionReason ? { targetVersionReason } : {}),
-      downgradeRisk: preflight.releaseTag
-        ? gitPinDowngradeRisk(currentVersion, preflight.releaseVersion)
-        : target.downgradeRisk,
+      downgradeRisk:
+        target.updateInstallKind === "git"
+          ? gitDowngrade
+            ? true
+            : gitPinDowngradeRisk(currentVersion, targetVersion)
+          : target.downgradeRisk,
       actions,
       notes,
       ...(preflight.preflightFailures?.length ? { failures: preflight.preflightFailures } : {}),
@@ -265,7 +300,10 @@ export async function previewUpdateCommand(params: {
       defaultRuntime.log(`  Mode: ${theme.muted(preview.mode)}`);
       defaultRuntime.log(`  Channel: ${theme.muted(preview.effectiveChannel)}`);
       defaultRuntime.log(`  Tag/spec: ${theme.muted(preview.tag)}`);
-      if (preflight.releaseTag && !preview.currentVersion) {
+      if (preview.targetSha) {
+        defaultRuntime.log(`  Target commit: ${theme.muted(preview.targetSha)}`);
+      }
+      if (target.updateInstallKind === "git" && !preview.currentVersion) {
         defaultRuntime.log("  Current version: unknown");
       } else if (preview.currentVersion) {
         defaultRuntime.log(`  Current version: ${theme.muted(preview.currentVersion)}`);
@@ -278,11 +316,21 @@ export async function previewUpdateCommand(params: {
       if (preview.downgradeRisk === null) {
         defaultRuntime.log(
           theme.warn(
-            "  Downgrade risk is unknown. Confirmation is required if the versions cannot be compared.",
+            target.updateInstallKind === "git" && !preflight.releaseTag
+              ? "  Downgrade risk is unknown because the versions cannot be compared."
+              : "  Downgrade risk is unknown. Confirmation is required if the versions cannot be compared.",
           ),
         );
       } else if (preview.downgradeRisk) {
-        defaultRuntime.log(theme.warn("  Downgrade confirmation would be required in a real run."));
+        defaultRuntime.log(
+          theme.warn(
+            opts.sha
+              ? "  The explicitly requested commit is older than the serving release."
+              : gitDowngrade
+                ? "  An explicit Git commit would be required in a real run."
+                : "  Downgrade confirmation would be required in a real run.",
+          ),
+        );
       }
 
       const printSection = (heading: string, lines: string[], format = (line: string) => line) => {
@@ -351,6 +399,7 @@ export async function preflightUpdateCommandSchemas(params: {
       preflightFailures: UpdateDryRunFailure[];
       releaseTag?: string;
       releaseVersion?: string;
+      gitTarget?: { version?: string; sha: string };
       service?: PreManagedServiceStop;
     }
   | undefined
@@ -388,6 +437,7 @@ export async function preflightUpdateCommandSchemas(params: {
   };
   const preflightNotes: string[] = [];
   const preflightFailures: UpdateDryRunFailure[] = [];
+  let gitTarget: { version?: string; sha: string } | undefined;
   let service: PreManagedServiceStop | undefined;
   if ((opts.dryRun || updateInstallKind === "package") && updateInstallKind !== "unknown") {
     try {
@@ -430,23 +480,25 @@ export async function preflightUpdateCommandSchemas(params: {
           );
         }
       }
-      const target =
+      const gitMetadata =
         updateInstallKind === "git"
           ? await inspectGitDryRunTargetSchemaVersions({
               root: switchToGit ? resolveGitInstallDir() : root,
               timeoutMs: updateStepTimeoutMs,
               channel,
-              devTarget,
               releaseTag,
+              devTarget: opts.sha ? { mode: "detached", ref: opts.sha } : devTarget,
             })
-          : {
-              // A no-op keeps the installed runtime, even if registry metadata describes an older build.
-              schemaVersions: params.packageAlreadyCurrent
-                ? undefined
-                : packageTargetSchemaVersions,
-            };
-      if (releaseTag && "version" in target) {
-        releaseVersion = target.version;
+          : undefined;
+      const target = gitMetadata ?? {
+        // A no-op keeps the installed runtime, even if registry metadata describes an older build.
+        schemaVersions: params.packageAlreadyCurrent ? undefined : packageTargetSchemaVersions,
+      };
+      if (releaseTag) {
+        releaseVersion = gitMetadata?.version;
+      }
+      if (gitMetadata?.sha) {
+        gitTarget = { version: gitMetadata.version, sha: gitMetadata.sha };
       }
       if ("metadataUnreadable" in target && target.metadataUnreadable) {
         preflightNotes.push(
@@ -586,6 +638,7 @@ export async function preflightUpdateCommandSchemas(params: {
     service,
     releaseTag,
     releaseVersion,
+    gitTarget,
   };
 }
 
