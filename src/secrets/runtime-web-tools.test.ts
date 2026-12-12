@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import { createPluginManifestRecordFixture } from "../plugins/plugin-metadata.test-support.js";
+import { resolveManifestContractOwnerPluginId } from "../plugins/plugin-registry-contributions.js";
 import type {
   PluginWebFetchProviderEntry,
   PluginWebSearchProviderEntry,
@@ -27,7 +28,9 @@ const { fallbackSearch } = vi.hoisted(() => ({
 }));
 
 const { fallbackFetch } = vi.hoisted(() => ({
-  fallbackFetch: vi.fn(() => buildTestWebFetchProviders()),
+  fallbackFetch: vi.fn<(params: { sandboxed?: boolean }) => PluginWebFetchProviderEntry[]>(() =>
+    buildTestWebFetchProviders(),
+  ),
 }));
 const { explicitSearch, explicitFetch } = vi.hoisted(() => ({
   explicitSearch: vi.fn<
@@ -50,7 +53,8 @@ const { manifestIds, manifestOwner, defaultManifestOwner } = vi.hoisted(() => {
     kimi: "moonshot",
     perplexity: "perplexity",
   };
-  const resolveOwner = ({ value }: { value: string }) => owners[value];
+  const resolveOwner: typeof resolveManifestContractOwnerPluginId = ({ value }) =>
+    value ? owners[value] : undefined;
   return {
     manifestIds: vi.fn(() => ["brave", "duckduckgo", "google", "moonshot", "perplexity", "xai"]),
     manifestOwner: vi.fn(resolveOwner),
@@ -216,7 +220,7 @@ describe("runtime web tools resolution", () => {
 
   beforeEach(() => {
     fallbackSearch.mockReset().mockImplementation(buildTestWebSearchProviders);
-    fallbackFetch.mockClear();
+    fallbackFetch.mockReset().mockImplementation(buildTestWebFetchProviders);
     explicitSearch.mockClear();
     explicitFetch.mockClear();
     bundledSearch.mockClear();
@@ -429,7 +433,7 @@ describe("runtime web tools resolution", () => {
     installedPlugins.mockReturnValue({
       [pluginId]: { source: "npm", spec: "@openclaw/external-fetch" },
     });
-    manifestOwner.mockImplementation(({ value, origin }: { value: string; origin?: string }) =>
+    manifestOwner.mockImplementation(({ value, origin }) =>
       value === "external-fetch" && origin !== "bundled" ? pluginId : undefined,
     );
 
@@ -856,5 +860,95 @@ describe("runtime web tools resolution", () => {
     });
     expect(bundledFetch).not.toHaveBeenCalled();
     expect(fallbackFetch).not.toHaveBeenCalled();
+  });
+
+  describe("with an unverified web fetch provider", () => {
+    function firecrawlManifest(origin: "config" | "global") {
+      return {
+        plugins: [
+          createPluginManifestRecordFixture({
+            id: "firecrawl",
+            origin,
+            contracts: { webFetchProviders: ["firecrawl"] },
+          }),
+        ],
+      };
+    }
+
+    function loadPathFirecrawlConfig(
+      fetch: Record<string, unknown>,
+      paths = ["/nix/store/openclaw-runtime-plugin-firecrawl"],
+    ): OpenClawConfig {
+      return asConfig({
+        plugins: {
+          load: { paths },
+          entries: {
+            firecrawl: createWebCredentialEntry("webFetch", envRef("FIRECRAWL_API_KEY"), {
+              enabled: true,
+            }),
+          },
+        },
+        ...webTool("fetch", fetch),
+      });
+    }
+
+    beforeEach(() => {
+      fallbackFetch.mockImplementation(({ sandboxed }) =>
+        sandboxed ? [] : buildTestWebFetchProviders(),
+      );
+      manifestOwner.mockImplementation(resolveManifestContractOwnerPluginId);
+    });
+
+    it("resolves the SecretRef of an explicitly selected load-path provider", async () => {
+      const { metadata, resolvedConfig, context } = await runRuntimeWebTools({
+        config: loadPathFirecrawlConfig({ provider: "firecrawl" }),
+        manifestRegistry: firecrawlManifest("config"),
+        env: { FIRECRAWL_API_KEY: "firecrawl-load-path-key" },
+      });
+
+      expect(metadata.fetch).toMatchObject({
+        providerConfigured: "firecrawl",
+        selectedProvider: "firecrawl",
+        selectedProviderKeySource: "secretRef",
+      });
+      expect(readFetchKey(resolvedConfig)).toBe("firecrawl-load-path-key");
+      expect(context.warnings).not.toContainEqual(
+        expect.objectContaining({ code: "WEB_FETCH_PROVIDER_INVALID_AUTODETECT" }),
+      );
+      expect(fallbackFetch).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ sandboxed: true }),
+      );
+      expect(fallbackFetch).toHaveBeenLastCalledWith(
+        expect.objectContaining({ origin: "config", onlyPluginIds: ["firecrawl"] }),
+      );
+    });
+
+    it.each([{ paths: [] }, { paths: ["/other-plugin"] }])(
+      "keeps an unverified install's SecretRef unresolved with load paths $paths",
+      async ({ paths }) => {
+        installedPlugins.mockReturnValue({ firecrawl: { source: "npm", spec: "firecrawl" } });
+        const { metadata, resolvedConfig } = await runRuntimeWebTools({
+          config: loadPathFirecrawlConfig({ provider: "firecrawl" }, paths),
+          manifestRegistry: firecrawlManifest("global"),
+          env: { FIRECRAWL_API_KEY: "firecrawl-test-key" },
+        });
+
+        expect(metadata.fetch.selectedProvider).toBeUndefined();
+        expect(readFetchKey(resolvedConfig)).toEqual(envRef("FIRECRAWL_API_KEY"));
+      },
+    );
+
+    it("keeps auto-detection limited to trusted providers", async () => {
+      const { metadata, resolvedConfig } = await runRuntimeWebTools({
+        config: loadPathFirecrawlConfig({ enabled: true }),
+        manifestRegistry: firecrawlManifest("config"),
+        env: { FIRECRAWL_API_KEY: "firecrawl-load-path-key" },
+      });
+
+      expect(metadata.fetch.selectedProvider).toBeUndefined();
+      expect(readFetchKey(resolvedConfig)).toEqual(envRef("FIRECRAWL_API_KEY"));
+      expect(fallbackFetch).toHaveBeenCalled();
+      expect(fallbackFetch.mock.calls.every(([params]) => params.sandboxed === true)).toBe(true);
+    });
   });
 });
