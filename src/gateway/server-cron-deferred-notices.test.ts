@@ -97,6 +97,57 @@ it("delivers a deferred webhook to the unconditional turn after a condition chec
   }
 });
 
+it("keeps a webhook received during a run for its next paced check, not an early forced run", async () => {
+  const adapter = gateway();
+  const expectedTarget = await captureSessionEventTargetForHost("main", SESSION);
+  const turns: string[][] = [];
+  let now = Date.now();
+  const cron = new CronService(
+    cronTestDeps({
+      storePath: resolveDefaultCronStorePath(process.env),
+      ...adapter,
+      resolveSessionEventTarget: adapter.resolveCronTarget,
+      nowMs: () => now,
+      runSessionEvent: async ({ sessionPreparation }) => {
+        const notices = sessionPreparation!.notices;
+        turns.push(notices.events.map((event) => event.text));
+        notices.start();
+        if (turns.length <= 2) {
+          await cron.deferHookWake({
+            agentId: "main",
+            expectedTarget,
+            commitGuard: () => {},
+            hookAction: "wake",
+            text: turns.length === 1 ? "Scheduled" : "Forced",
+          });
+        }
+        if (turns.length === 1) {
+          return { status: "ok", nextCheck: { delayMs: 300_000 } };
+        }
+        return { status: "ok" };
+      },
+    }),
+  );
+  try {
+    const job = await cron.add(
+      cronTestInput({
+        ...receiver,
+        pacing: { min: "1m", max: "1h" },
+        schedule: { kind: "every", everyMs: 86_400_000 },
+      }),
+    );
+    now = job.state.nextRunAtMs!;
+    await cron.run(job.id, "due");
+    now += 120_000;
+    await cron.run(job.id, "force");
+    now += 180_000;
+    await cron.run(job.id, "due");
+    expect(turns).toEqual([[], [], ["Scheduled", "Forced"]]);
+  } finally {
+    cron.stop();
+  }
+});
+
 it("retains the notice until adoption, not preparation, and never replays it after restart", async () => {
   const job = cronTestJob({ ...receiver, id: "all-day-reminder" });
   const slot = Date.now() + 60_000;
