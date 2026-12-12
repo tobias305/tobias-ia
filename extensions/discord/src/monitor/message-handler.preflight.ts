@@ -399,7 +399,7 @@ export async function preflightDiscordMessage(
   if (params.isPolicyCurrent?.() === false) {
     return null;
   }
-  const { transcript: preflightTranscript } = await resolveDiscordPreflightAudioMentionContext({
+  const preflightAudio = await resolveDiscordPreflightAudioMentionContext({
     message: messages.length === 1 ? message : { content: baseText },
     chatType: isGroupDm ? "group" : isDirectMessage ? "direct" : "channel",
     sessionKey: boundSessionKey || effectiveRoute.sessionKey,
@@ -408,6 +408,7 @@ export async function preflightDiscordMessage(
     cfg: params.cfg,
     abortSignal: params.abortSignal,
   });
+  const preflightTranscript = preflightAudio.transcript;
   if (params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
     return null;
   }
@@ -611,7 +612,14 @@ export async function preflightDiscordMessage(
     commandSource,
     commandBody,
     messageText,
-    ...(preflightTranscript !== undefined ? { preflightAudioTranscript: preflightTranscript } : {}),
+    ...(preflightTranscript !== undefined
+      ? {
+          preflightAudioTranscript: preflightTranscript,
+          ...(preflightAudio.attachmentIndex !== undefined
+            ? { preflightAudioAttachmentIndex: preflightAudio.attachmentIndex }
+            : {}),
+        }
+      : {}),
     preparedMedia,
     conversationAvatar,
     route: effectiveRoute,

@@ -29,6 +29,7 @@ const scopeFacts = {
 
 function preflight(
   message: Parameters<typeof resolveDiscordPreflightAudioMentionContext>[0]["message"],
+  overrideCfg = cfg,
 ) {
   return resolveDiscordPreflightAudioMentionContext({
     message,
@@ -36,7 +37,7 @@ function preflight(
     sessionKey: scopeFacts.SessionKey,
     shouldRequireMention: false,
     mentionRegexes: [],
-    cfg,
+    cfg: overrideCfg,
   });
 }
 
@@ -54,7 +55,11 @@ describe("resolveDiscordPreflightAudioMentionContext", () => {
       cfg,
       agentDir: undefined,
     });
-    expect(result).toEqual({ hasTypedText: false, transcript: "hello from dm" });
+    expect(result).toEqual({
+      hasTypedText: false,
+      transcript: "hello from dm",
+      attachmentIndex: 0,
+    });
   });
 
   it.each([
@@ -106,5 +111,23 @@ describe("resolveDiscordPreflightAudioMentionContext", () => {
       cfg,
       agentDir: undefined,
     });
+  });
+
+  it("defers echo without mutating config and keeps attachment index", async () => {
+    const c = { tools: { media: { audio: { echoTranscript: true } } } };
+    transcribeFirstAudioMock.mockResolvedValue("hello from dm");
+    const attachments = [
+      { url: "https://cdn.example/p.png", content_type: "image/png" },
+      { url: "https://cdn.example/v.ogg", content_type: "application/ogg", waveform: "AAAA" },
+    ];
+    expect(await preflight({ attachments }, c)).toEqual({
+      hasTypedText: false,
+      transcript: "hello from dm",
+      attachmentIndex: 1,
+    });
+    expect(
+      transcribeFirstAudioMock.mock.calls[0]?.[0]?.cfg?.tools?.media?.audio?.echoTranscript,
+    ).toBe(false);
+    expect(c.tools.media.audio.echoTranscript).toBe(true);
   });
 });

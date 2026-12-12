@@ -48,10 +48,10 @@ const discordPreflightAudio = createChannelPreflightAudio({
   channel: "discord",
   isAudio: (attachment: DiscordAudioAttachment) =>
     Boolean(normalizeOptionalString(attachment.url) && inferAudioAttachmentMime(attachment)),
-  // Discord uses this transcript only for mention admission and has no deferred
-  // admitted-message echo, so its transcription config must remain unchanged.
-  deferTranscriptEcho: false,
 });
+
+export const sendDiscordPreflightAudioTranscriptEcho =
+  discordPreflightAudio.send.bind(discordPreflightAudio);
 
 export async function resolveDiscordPreflightAudioMentionContext(params: {
   message: {
@@ -64,11 +64,20 @@ export async function resolveDiscordPreflightAudioMentionContext(params: {
   mentionRegexes: RegExp[];
   cfg: OpenClawConfig;
   abortSignal?: AbortSignal;
-}) {
-  const audioAttachments = Array.isArray(params.message.attachments)
-    ? params.message.attachments.filter(discordPreflightAudio.isAudio)
-    : [];
-  const hasAudioAttachment = audioAttachments.length > 0;
+}): Promise<{
+  hasTypedText: boolean;
+  transcript?: string;
+  attachmentIndex?: number;
+}> {
+  const attachments = Array.isArray(params.message.attachments) ? params.message.attachments : [];
+  const audioEntries = attachments.flatMap((attachment, attachmentIndex) => {
+    if (!discordPreflightAudio.isAudio(attachment)) {
+      return [];
+    }
+    const url = normalizeOptionalString(attachment.url);
+    return url ? [{ attachmentIndex, url, contentType: inferAudioAttachmentMime(attachment) }] : [];
+  });
+  const hasAudioAttachment = audioEntries.length > 0;
   const hasTypedText = Boolean(params.message.content?.trim());
   const needsPreflightTranscription =
     hasAudioAttachment &&
@@ -78,16 +87,15 @@ export async function resolveDiscordPreflightAudioMentionContext(params: {
       (params.shouldRequireMention && params.mentionRegexes.length > 0));
 
   let transcript: string | undefined;
+  let attachmentIndex: number | undefined;
   if (needsPreflightTranscription) {
     if (params.abortSignal?.aborted) {
       return {
         hasTypedText,
       };
     }
-    const media = audioAttachments.flatMap((attachment) => {
-      const url = normalizeOptionalString(attachment.url);
-      return url ? [{ url, contentType: inferAudioAttachmentMime(attachment) }] : [];
-    });
+    const media: Array<{ url: string; contentType?: string; transcribed?: boolean }> =
+      audioEntries.map(({ url, contentType }) => ({ url, contentType }));
     if (media.length > 0) {
       transcript = await discordPreflightAudio.resolve({
         request: {
@@ -103,11 +111,16 @@ export async function resolveDiscordPreflightAudioMentionContext(params: {
         },
         abortSignal: params.abortSignal,
       });
+      if (transcript !== undefined) {
+        const transcribedIndex = media.findIndex((entry) => entry.transcribed === true);
+        attachmentIndex = audioEntries[Math.max(transcribedIndex, 0)]?.attachmentIndex;
+      }
     }
   }
 
   return {
     hasTypedText,
     transcript,
+    ...(attachmentIndex !== undefined ? { attachmentIndex } : {}),
   };
 }
