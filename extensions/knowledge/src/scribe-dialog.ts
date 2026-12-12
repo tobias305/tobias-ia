@@ -61,7 +61,10 @@ export function scribeText(
     return scribe.title;
   }
   if (key === "blurb") {
-    return scribe.supplied?.blurb ?? t("knowledge.scribes.supplied.unavailable");
+    return (
+      scribe.supplied?.blurb ??
+      t(`knowledge.scribes.${scribe.unavailable?.retired ? "suggested" : "supplied"}.unavailable`)
+    );
   }
   return t(`knowledge.scribes.supplied.${key}`);
 }

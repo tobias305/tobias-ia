@@ -38,6 +38,7 @@ import {
   CardSummary,
   Summary,
 } from "./inspection-contract.js";
+import { SCRIBE_ASSESSMENT_LIMITS as limits } from "./limits.js";
 import { MaintenanceStatus } from "./maintenance-contract.js";
 import {
   MemoryImportProgressInput,
@@ -653,6 +654,45 @@ export const contract = defineFeatureContract({
         "Check the selected agent's required Scribe tools without starting work or changing policy.",
       input: Type.Object({ agent: text(64), scribe: text(64) }, { additionalProperties: false }),
       output: Type.Object({ missing: Type.Array(text(128)) }, { additionalProperties: false }),
+    },
+    scribe_assess: {
+      kind: "action",
+      description:
+        "Decide from an installed source's skills and read-only tools whether a scribe could learn from it, and draft its run recipe when it can. Starts no work and saves nothing.",
+      input: Type.Object(
+        {
+          source: text(limits.sourceChars),
+          skills: Type.Array(
+            Type.Object(
+              {
+                name: text(limits.skillNameChars),
+                content: Type.String({ maxLength: limits.skillContentChars }),
+              },
+              { additionalProperties: false },
+            ),
+            { maxItems: limits.skills },
+          ),
+          tools: Type.Array(
+            Type.Object(
+              {
+                id: text(limits.toolIdChars),
+                description: Type.String({ maxLength: limits.descriptionChars }),
+              },
+              { additionalProperties: false },
+            ),
+            { maxItems: limits.tools },
+          ),
+        },
+        { additionalProperties: false },
+      ),
+      output: Type.Object(
+        {
+          worth: Type.Boolean(),
+          reason: Type.String({ maxLength: 600 }),
+          recipe: Type.Optional(Type.String({ maxLength: 4000 })),
+        },
+        { additionalProperties: false },
+      ),
     },
     maintenance_status: {
       kind: "query",

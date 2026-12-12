@@ -40,6 +40,7 @@ import {
 import { queryFreshness } from "./query-freshness.js";
 import { registerRecallGateHook } from "./recall-gate-hook.js";
 import { NOTHING_SAVED } from "./remember-contract.js";
+import { assessSource } from "./scribe-assess.js";
 import { scribeById } from "./scribes-catalog.js";
 import type { StorageOperations } from "./storage-host.js";
 import { canonical, scopeKey } from "./storage-types.js";
@@ -66,6 +67,7 @@ type StoreHandlers = Omit<
   | "agent_action"
   | "maintenance_status"
   | "scribe_preflight"
+  | "scribe_assess"
 >;
 const WRITE_TOOLS = new Set([
   "knowledge_remember",
@@ -795,6 +797,17 @@ export function createKnowledgeService(
           report.tools.filter((tool) => !tool.available).map((tool) => tool.name),
         ),
       };
+    },
+    scribe_assess: async (input, context) => {
+      if (context.source !== "session-action") {
+        throw operatorOnly();
+      }
+      const { agentId, client } = context.action;
+      if (!agentId || !stores.agents().includes(agentId) || !client?.allowsAgent?.(agentId)) {
+        throw new Error("Scribe setup is unavailable for this agent.");
+      }
+      client.assertCurrent?.();
+      return assessSource(api.runtime.llm, agentId, input.source, input.skills, input.tools);
     },
   };
 }

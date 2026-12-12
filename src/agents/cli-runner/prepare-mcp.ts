@@ -76,6 +76,7 @@ export async function prepareCliMcpToolProjection(
       | "bundledTools"
       | "authProfileStore"
       | "authProfileStoreAgentDir"
+      | "skillsSnapshot"
     >;
     /** The memory audience a loopback grant on a session carries. */
     forGrant: (sessionKey: string) => Promise<Pick<McpScope, "memoryAudience">>;

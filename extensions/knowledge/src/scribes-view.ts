@@ -1,4 +1,6 @@
+import { truncateUtf16Safe } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { t } from "./i18n/index.js";
+import { SCRIBE_ASSESSMENT_LIMITS } from "./limits.js";
 /** The Scribes tab: the list of scribes grouped by state, and one scribe's detail and controls. */
 import type { Page } from "./page-context.js";
 import { button, chip, el } from "./page-dom.js";
@@ -22,6 +24,7 @@ import {
 } from "./scribe-run-history.js";
 import { openScheduleDialog } from "./scribe-schedule-dialog.js";
 import { settingsValue } from "./scribe-settings-dialog.js";
+import { assessedScribe, offersReading, suggestScribes } from "./scribe-suggestions.js";
 import {
   needsUpgrade,
   replacesTurnCreated,
@@ -145,7 +148,11 @@ function activeMeta(snapshot: ScribeSnapshot) {
   meta.append(dot);
   const parts: string[] = [];
   if (snapshot.scribe.unavailable) {
-    parts.push(t("knowledge.scribes.supplied.unavailableShort"));
+    parts.push(
+      t(
+        `knowledge.scribes.${snapshot.scribe.unavailable.retired ? "suggested" : "supplied"}.unavailableShort`,
+      ),
+    );
   }
   if (status === "starting") {
     parts.push(t("knowledge.scribes.settingUp"));
@@ -231,12 +238,15 @@ export async function scribes(ui: Page, n: number, target: HTMLElement) {
   const answer = await host
     .request<{ recipes?: unknown }>("plugins.recipes", { kind: "knowledge.scribe" })
     .catch(() => undefined);
-  const supplied = (Array.isArray(answer?.recipes) ? answer.recipes : []).flatMap(
+  const discovered = (Array.isArray(answer?.recipes) ? answer.recipes : []).flatMap(
     (recipe) => parseScribeRecipe(recipe) ?? [],
   );
+  const { drafts, isRetiredDraft } = await suggestScribes(host, agentId, discovered);
+  const supplied = [...discovered, ...drafts];
+  const load = () => loadScribes(host, agentId, ui.feature, supplied, isRetiredDraft);
   const selected = scribeById(s.scribe);
   const [loaded, detection] = await Promise.all([
-    loadScribes(host, agentId, ui.feature, supplied),
+    load(),
     // A detail only needs detection for its plugin; the list shows every scribe's facts.
     selected && !selected.plugin
       ? Promise.resolve({})
@@ -247,7 +257,7 @@ export async function scribes(ui: Page, n: number, target: HTMLElement) {
   if (host.connection.canAdmin) {
     const wrote = await Promise.all(snapshots.map((snapshot) => update(ui, snapshot, agentId)));
     if (wrote.some(Boolean)) {
-      snapshots = await loadScribes(host, agentId, ui.feature, supplied);
+      snapshots = await load();
     }
   }
   const snapshot = s.scribe ? snapshots.find((entry) => entry.scribe.id === s.scribe) : undefined;
@@ -335,6 +345,81 @@ function start(ui: Page, snapshot: ScribeSnapshot, detection: ScribeDetection) {
   });
 }
 
+async function setUpDraft(
+  ui: Page,
+  snapshot: ScribeSnapshot,
+  detection: ScribeDetection,
+  control: HTMLButtonElement,
+  note: HTMLElement,
+) {
+  const { scribe } = snapshot;
+  const { drafted } = scribe;
+  if (!drafted || drafted.agentId !== ui.viewedAgent()) {
+    return;
+  }
+  const host = ui.s.context.host;
+  const label = control.textContent;
+  note.querySelector(".scribe-assessment")?.remove();
+  control.disabled = true;
+  control.textContent = t("knowledge.scribes.suggested.reading", { source: drafted.source });
+  try {
+    const agentId = ui.viewedAgent();
+    const skills = await Promise.all(
+      drafted.skills.map(async ({ name, file }) => {
+        const { content } = await host.request<{ content: string }>("skills.files.get", {
+          agentId,
+          path: file,
+        });
+        return {
+          name,
+          content: truncateUtf16Safe(content, SCRIBE_ASSESSMENT_LIMITS.skillContentChars),
+        };
+      }),
+    );
+    if (ui.viewedAgent() !== agentId || !control.isConnected) {
+      return;
+    }
+    const answer = await ui.base.invoke(
+      "scribe_assess",
+      {
+        source: drafted.source,
+        skills,
+        tools: [...drafted.tools],
+      },
+      { agentId, sessionKey: `agent:${agentId}:main` },
+    );
+    if (ui.viewedAgent() !== agentId || !control.isConnected) {
+      return;
+    }
+    if (answer.worth && answer.recipe) {
+      start(
+        ui,
+        {
+          ...snapshot,
+          scribe: assessedScribe({ ...scribe, drafted }, answer.reason, answer.recipe),
+        },
+        detection,
+      );
+    } else {
+      note.append(
+        el(
+          "span",
+          t("knowledge.scribes.suggested.nothing", {
+            source: drafted.source,
+            reason: answer.reason,
+          }),
+          "scribe-meta scribe-assessment",
+        ),
+      );
+    }
+  } catch (error) {
+    note.append(el("span", ui.errorText(error), "scribe-meta knowledge-error scribe-assessment"));
+  } finally {
+    control.disabled = false;
+    control.textContent = label;
+  }
+}
+
 /** Show one scribe's detail, or the list for an empty id. */
 function openScribe(ui: Page, id: string) {
   ui.s.scribe = id;
@@ -349,7 +434,8 @@ function list(ui: Page, snapshots: ScribeSnapshot[], detection: ScribeDetection)
     rest = snapshots.filter((entry) => !isOn(entry.status));
   for (const [heading, group] of [
     ["on", on],
-    ["available", rest],
+    ["suggested", rest.filter((entry) => entry.scribe.supplied && offersReading(entry.scribe))],
+    ["available", rest.filter((entry) => !entry.scribe.supplied)],
   ] as const) {
     if (!group.length) {
       continue;
@@ -441,7 +527,10 @@ function availableRow(
   }
   const startButton = button(
     scribeText(scribe, "start"),
-    () => start(ui, snapshot, detection),
+    () =>
+      scribe.drafted
+        ? void setUpDraft(ui, snapshot, detection, startButton, copy)
+        : start(ui, snapshot, detection),
     blocked
       ? "knowledge-button knowledge-small"
       : "knowledge-button knowledge-primary knowledge-small",
@@ -524,7 +613,8 @@ function detail(
     controls.push(node);
     return node;
   };
-  if (job && status !== "missing") {
+  const retired = scribe.unavailable?.retired;
+  if (job && status !== "missing" && !retired) {
     actions.append(
       control(
         t("knowledge.scribes.runNow"),
@@ -558,7 +648,7 @@ function detail(
           ),
     );
   }
-  if (job && status !== "missing") {
+  if (job && status !== "missing" && !(retired && !job.enabled)) {
     const paused = !job.enabled;
     actions.append(
       control(
@@ -598,7 +688,10 @@ function detail(
   if (!job && status !== "starting") {
     const again = button(
       status === "failing" ? t("knowledge.scribes.startAgain") : scribeText(scribe, "start"),
-      () => start(ui, snapshot, detection),
+      () =>
+        scribe.drafted
+          ? void setUpDraft(ui, snapshot, detection, again, actions)
+          : start(ui, snapshot, detection),
       "knowledge-button knowledge-primary knowledge-small",
     );
     again.disabled = !canStart(ui, scribe);

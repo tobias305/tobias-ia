@@ -100,7 +100,15 @@ export type ScribeDefinition = {
   modes: readonly ScribeMode[];
   requiredTools?: { core: readonly string[]; knowledge: readonly string[] };
   supplied?: SuppliedScribe;
-  unavailable?: { plugin?: string };
+  drafted?: {
+    agentId: string;
+    pluginId?: string;
+    clawhub?: { slug: string; registry: string };
+    source: string;
+    skills: readonly { name: string; file: string }[];
+    tools: readonly { id: string; description: string }[];
+  };
+  unavailable?: { plugin?: string; retired?: boolean };
 };
 
 /** Schedule an ongoing conversations scribe uses: daily at 4:00 AM in the operator's timezone. */
@@ -220,6 +228,38 @@ export const SCRIBES: readonly ScribeDefinition[] = [
 ];
 
 const isBuiltIn = (id: string): id is BuiltInScribeId => SCRIBES.some((scribe) => scribe.id === id);
+
+export const DRAFTED_TOOLS = [
+  "annotate",
+  "attach",
+  "attachment",
+  "connections",
+  "correct",
+  "create_claim",
+  "create_relationship",
+  "edit_body",
+  "evidence_read",
+  "extract_section",
+  "grep",
+  "history",
+  "lookup",
+  "merge",
+  "mutation",
+  "ontology",
+  "publish_batch",
+  "record",
+  "records",
+  "remember",
+  "resume",
+  "save_page",
+  "scribe_checkpoint",
+  "source_check",
+  "status",
+  "supersede",
+  "timeline",
+  "verify",
+  "withdraw",
+].map((tool) => `knowledge_${tool}`);
 
 export const SCRIBE_NAME = /^[a-z][a-z0-9-]{0,47}$/;
 export const PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -382,7 +422,7 @@ export const SCHEDULE_CHOICES: Partial<Record<ScribeId, readonly string[]>> = {
 export const scheduleWords = (expr: string): string | undefined => SCHEDULE_WORDS[expr];
 
 // "a, b and c".
-const listWords = (items: string[]) =>
+export const listWords = (items: string[]) =>
   items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "none");
 
 /**

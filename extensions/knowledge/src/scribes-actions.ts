@@ -148,6 +148,14 @@ async function declareScribe(
         declarationKey: scribeDeclarationKey(scribe.id),
         payload: {
           ...declaration.saved?.payload,
+          ...(!declaration.saved &&
+            scribe.drafted && {
+              scribeReaders: {
+                ...(scribe.drafted.pluginId && { pluginId: scribe.drafted.pluginId }),
+                ...(scribe.drafted.clawhub && { clawhub: scribe.drafted.clawhub }),
+                skills: scribe.drafted.skills.map((skill) => skill.name),
+              },
+            }),
           ...(approvedGrant ??
             declaration.saved?.grant ??
             (scribe.supplied
