@@ -2,7 +2,11 @@ import { hash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runNodeScript } from "../../../test/helpers/run-node-script.js";
-import { createPromptCacheRequestObserver } from "./prompt-cache-request-observer.js";
+import { declarePromptHistoryRewrite } from "./prompt-cache-observability.js";
+import {
+  createPromptCacheRequestObserver,
+  shouldWarnPromptCacheDrop,
+} from "./prompt-cache-request-observer.js";
 import { prepareProviderPrompt } from "./provider-prompt-serialization.js";
 
 let testScope = 0;
@@ -45,7 +49,7 @@ async function measure(observer: Observer, body: unknown, cacheRead?: number) {
       ? undefined
       : {
           cacheRead,
-          contextUsage: { state: "available", promptTokens: 10_000, totalTokens: 10_100 },
+          contextUsage: { state: "available", promptTokens: 30_000, totalTokens: 30_100 },
         },
     fingerprint(body),
     { responseId: "resp-cache-fixture" },
@@ -181,7 +185,7 @@ describe("prompt cache request observer", () => {
         changes: null,
         providerPrefix: expected,
         requestGapMs: 2_000,
-        promptTokens: 10_000,
+        promptTokens: 30_000,
         responseId: "resp-cache-fixture",
       });
       if (dropCause) {
@@ -223,6 +227,207 @@ describe("prompt cache request observer", () => {
       });
     },
   );
+
+  it("flags zero reuse of a prefix the previous request wrote, then accepts recovery and appends", async () => {
+    const observer = createObserver(scopedKey("cold-write"));
+    const payload = {
+      instructions: "original system",
+      input: [{ role: "user", content: "first" }],
+    };
+    const observed: Array<ReturnType<Observer["getObservation"]>> = [];
+    for (const [cacheRead, cacheWrite] of [
+      [0, 6_000],
+      [0, 6_200],
+      [6_200, 300],
+      [6_500, 300],
+    ]) {
+      await requestContext(observer);
+      observer.onModelUsage({ input: 50, cacheRead, cacheWrite }, fingerprint(payload));
+      observed.push(observer.getObservation());
+    }
+    expect(observed.map((observation) => observation?.broke)).toEqual([false, true, false, false]);
+    expect(observed[1]).toMatchObject({
+      previousCacheRead: 0,
+      previousCacheWrite: 6_000,
+      previousReusable: 6_000,
+      cacheRead: 0,
+      providerPrefix: "prefix-match",
+      dropCause: "provider-cache-reuse-lost:unchanged-prefix",
+    });
+  });
+
+  it("does not compare against cumulative multi-iteration cache totals", async () => {
+    const observer = createObserver(scopedKey("iterations"));
+    const usage = (input: number, cacheRead: number, cacheWrite: number, promptTokens: number) => ({
+      input,
+      cacheRead,
+      cacheWrite,
+      contextUsage: { state: "available" as const, promptTokens, totalTokens: promptTokens + 10 },
+    });
+    await requestContext(observer);
+    // Iteration 1 wrote 6,000; the final iteration read them with 3,000 uncached tokens.
+    observer.onModelUsage(usage(3_100, 6_000, 6_000, 9_050));
+    await requestContext(observer);
+    observer.onModelUsage(usage(3_100, 6_000, 0, 9_100));
+    expect(observer.getObservation()?.broke).toBe(false);
+    await requestContext(observer);
+    observer.onModelUsage(usage(9_150, 0, 0, 9_150));
+    expect(observer.getObservation()).toMatchObject({ broke: true, previousReusable: 6_000 });
+  });
+
+  it("keeps cold-write loss visible but unattributed when no final wire prefix was compared", async () => {
+    // Transports that do not encode their own body, or whose payload a hook rewrote, record none.
+    const observer = createObserver(scopedKey("unfingerprinted"));
+    const observe = async (cacheRead: number, cacheWrite: number) => {
+      await requestContext(observer);
+      observer.onModelUsage({ input: 50, cacheRead, cacheWrite });
+      const observation = observer.getObservation()!;
+      return { ...observation, warn: observation.broke && shouldWarnPromptCacheDrop(observation) };
+    };
+    await observe(0, 6_000);
+    expect(await observe(0, 6_200)).toMatchObject({
+      broke: true,
+      warn: true,
+      dropCause: "unattributed:provider-prompt-unavailable",
+      previousReusable: 6_000,
+    });
+    expect(await observe(6_200, 300)).toMatchObject({ broke: false });
+    // A partial unattributed drop keeps its existing debug level.
+    expect(await observe(2_000, 4_500)).toMatchObject({
+      broke: true,
+      warn: false,
+      dropCause: "unattributed:provider-prompt-unavailable",
+    });
+  });
+
+  const blank = { input: 0, cacheRead: 0, cacheWrite: 0 };
+  const noTelemetry = {
+    input: 6_000,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cacheTelemetry: { state: "unavailable" as const },
+  };
+  const used = (input: number, cacheRead: number, cacheWrite: number) => ({
+    input,
+    cacheRead,
+    cacheWrite,
+  });
+  it.each([
+    [
+      "read baseline, blank report, input-only miss, healthy return",
+      [used(50, 9_000, 0), blank, used(9_050, 0, 0), used(50, 0, 9_000), used(50, 9_000, 100)],
+      [false, false, true, false, false],
+    ],
+    [
+      "write baseline, blank report, write-only miss, healthy return",
+      [used(50, 0, 6_000), blank, used(0, 0, 6_000), used(50, 6_000, 100)],
+      [false, false, true, false],
+    ],
+    [
+      "drop just below the token threshold",
+      [used(50, 0, 6_000), used(50, 5_100, 900)],
+      [false, false],
+    ],
+    [
+      "drop just above the token threshold",
+      [used(50, 0, 6_000), used(50, 4_900, 1_100)],
+      [false, true],
+    ],
+    [
+      "small complete miss below the threshold, then reuse",
+      [used(0, 0, 500), used(0, 0, 500), used(0, 500, 20), blank],
+      [false, true, false, false],
+    ],
+    [
+      "omitted cache read is unmeasured, explicit zero is a miss",
+      [used(50, 9_000, 0), { input: 9_050 }, used(9_050, 0, 0)],
+      [false, false, true],
+    ],
+    [
+      "baseline kept across a report without cache telemetry",
+      [used(50, 0, 6_000), noTelemetry, used(0, 0, 6_000)],
+      [false, false, true],
+    ],
+  ])("measures %s", async (name, usages, expected) => {
+    const observer = createObserver(scopedKey(`matrix-${name}`));
+    const broke: Array<boolean | undefined> = [];
+    for (const usage of usages) {
+      await requestContext(observer);
+      observer.onModelUsage(usage);
+      broke.push(observer.getObservation()?.broke);
+    }
+    expect(broke).toEqual(expected);
+  });
+
+  it("keeps cause evidence across a blank usage report", async () => {
+    vi.stubEnv("OPENCLAW_PROMPT_CACHE_ASSERT", "0");
+    const observer = createObserver(scopedKey("blank-evidence"));
+    await requestContext(observer, "before");
+    observer.onModelUsage(used(50, 9_000, 0));
+    await requestContext(observer, "after");
+    observer.onModelUsage(blank);
+    await requestContext(observer, "after");
+    observer.onModelUsage(used(9_050, 0, 0));
+    expect(observer.getObservation()).toMatchObject({
+      broke: true,
+      previousReusable: 9_000,
+      dropCause: "tracked-input-change",
+      changes: [{ code: "systemPrompt" }],
+    });
+  });
+
+  it.each([
+    // Anthropic Messages: an unreadable final iteration keeps cumulative billing totals.
+    ["anthropic-messages", {}, false],
+    // OpenAI Responses: exact cached tokens without total or output counts.
+    ["openai-responses", {}, true],
+    // OpenAI-compatible completions: explicit cache telemetry without total_tokens.
+    ["openai-completions", { cacheTelemetry: { state: "available" as const } }, true],
+  ] as const)(
+    "with unavailable context totals on %s, keeps a baseline only for exact counts",
+    async (api, telemetry, keepsBaseline) => {
+      const observer = createObserver(scopedKey(`context-unavailable-${api}`));
+      const observe = async (usage: Parameters<Observer["onModelUsage"]>[0]) => {
+        await observer.onModelRequest(
+          { ...model, api },
+          { systemPrompt: "original system", messages: [] },
+        );
+        observer.onModelUsage(usage);
+        return observer.getObservation();
+      };
+      await observe({
+        input: 50,
+        cacheRead: 9_000,
+        cacheWrite: 0,
+        ...telemetry,
+        contextUsage: { state: "unavailable" },
+      });
+      expect((await observe({ input: 9_050, cacheRead: 0, cacheWrite: 0 }))?.broke).toBe(
+        keepsBaseline,
+      );
+      await observe({ input: 50, cacheRead: 0, cacheWrite: 9_000 });
+      // Comparison resumes after the next measured request on every API.
+      expect(await observe({ input: 9_050, cacheRead: 0, cacheWrite: 0 })).toMatchObject({
+        broke: true,
+        previousReusable: 9_000,
+      });
+    },
+  );
+
+  it("attributes a drop after a declared compaction to compaction", async () => {
+    const sessionId = scopedKey("compaction");
+    const observer = createObserver(sessionId);
+    await requestContext(observer);
+    observer.onModelUsage({ input: 50, cacheRead: 9_000, cacheWrite: 300 });
+    declarePromptHistoryRewrite({ sessionId, reason: "compaction" });
+    await requestContext(observer);
+    observer.onModelUsage({ input: 50, cacheRead: 0, cacheWrite: 2_000 });
+    expect(observer.getObservation()).toMatchObject({
+      broke: true,
+      dropCause: "compaction",
+      changes: [{ code: "compaction" }],
+    });
+  });
 
   it("observes a miss and subsequent hits with per-turn request indices", async () => {
     const turns = [[10_000], [0, 10_000, 10_000]];
