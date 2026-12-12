@@ -46,9 +46,18 @@ export function registerMediaUnderstandingCommand(parent: Command, kind: "audio"
         const { describeVideoFile, runMediaFileWithModel, transcribeAudioFile } =
           await import("../../media-understanding/runtime.js");
         const commandName = audio ? "infer audio transcribe" : "infer video.describe";
+        const mediaSectionTargetIds = audio
+          ? ["tools.media.audio.request.headers.*", "tools.media.audio.request.auth.token"]
+          : ["tools.media.video.request.headers.*", "tools.media.video.request.auth.token"];
+        const targetIds = getModelsCommandSecretTargetIds();
+        const optionalTargetIds = new Set(mediaSectionTargetIds);
+        for (const id of mediaSectionTargetIds) {
+          targetIds.add(id);
+        }
         const { cfg, agentId, agentDir } = await resolveLocalCapabilityAgent({
           commandName,
-          targetIds: getModelsCommandSecretTargetIds(),
+          targetIds,
+          optionalTargetIds,
           agent,
           ...(audio ? {} : { surface: "infer video describe" }),
         });

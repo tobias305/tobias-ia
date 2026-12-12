@@ -351,6 +351,162 @@ it("resolves only the selected audio model's request secrets", async () =>
       }
     },
   ));
+it("resolves audio section request bearer SecretRef for infer audio transcribe", async () =>
+  withOpenClawTestState(
+    { env: { [envKey]: apiKey, DEEPGRAM_API_KEY: undefined } },
+    async (state) => {
+      const localRef: SecretInput = { source: "env", provider: "default", id: envKey };
+      const cfg: OpenClawConfig = {
+        agents: { entries: { ops: { agentDir: state.agentDir("ops") } } },
+        models: { providers: { deepgram: { apiKey: "literal-provider-key" } } },
+        tools: {
+          media: {
+            audio: { request: { auth: { mode: "authorization-bearer", token: localRef } } },
+            models: [
+              {
+                provider: "deepgram",
+                baseUrl: "https://proxy.example/v1",
+                model: "nova-3",
+                capabilities: ["audio"],
+              },
+            ],
+          },
+        },
+      };
+      setRuntimeConfigSnapshot(structuredClone(cfg), structuredClone(cfg));
+      vi.spyOn(commandSecretRequest, "callGatewaySecretsResolve").mockRejectedValue(
+        new Error("Offline fixture"),
+      );
+      const transcribe = vi.fn(async () => ({ text: "fixture transcript", model: "nova-3" }));
+      vi.spyOn(mediaRegistry, "buildMediaUnderstandingRegistry").mockReturnValue(
+        new Map([
+          [
+            "deepgram",
+            {
+              id: "deepgram",
+              capabilities: ["audio"],
+              transcribeAudio: async ({ request }) => {
+                expect(request?.auth).toEqual({ mode: "authorization-bearer", token: apiKey });
+                return transcribe();
+              },
+            },
+          ],
+        ]),
+      );
+      const file = path.join(state.workspaceDir, "input.wav");
+      await writeFile(file, Buffer.alloc(4096));
+      await runLocalCapability([
+        "audio",
+        "transcribe",
+        "--file",
+        file,
+        "--model",
+        "deepgram/nova-3",
+      ]);
+      expect(transcribe).toHaveBeenCalled();
+    },
+  ));
+
+it("resolves video section request bearer SecretRef for infer video describe", async () =>
+  withOpenClawTestState({ env: { [envKey]: apiKey } }, async (state) => {
+    const localRef: SecretInput = { source: "env", provider: "default", id: envKey };
+    const cfg: OpenClawConfig = {
+      agents: { entries: { ops: { agentDir: state.agentDir("ops") } } },
+      models: { providers: { moonshot: { apiKey: "literal-provider-key" } } },
+      tools: {
+        media: {
+          video: { request: { auth: { mode: "authorization-bearer", token: localRef } } },
+          models: [
+            {
+              provider: "moonshot",
+              baseUrl: "https://proxy.example/v1",
+              model: "moonshot-video",
+              capabilities: ["video"],
+            },
+          ],
+        },
+      },
+    };
+    setRuntimeConfigSnapshot(structuredClone(cfg), structuredClone(cfg));
+    vi.spyOn(commandSecretRequest, "callGatewaySecretsResolve").mockRejectedValue(
+      new Error("Offline fixture"),
+    );
+    const describe = vi.fn(async () => ({ text: "fixture description", model: "moonshot-video" }));
+    vi.spyOn(mediaRegistry, "buildMediaUnderstandingRegistry").mockReturnValue(
+      new Map([
+        [
+          "moonshot",
+          {
+            id: "moonshot",
+            capabilities: ["video"],
+            describeVideo: async ({ request }) => {
+              expect(request?.auth).toEqual({ mode: "authorization-bearer", token: apiKey });
+              return describe();
+            },
+          },
+        ],
+      ]),
+    );
+    const file = path.join(state.workspaceDir, "input.mp4");
+    await writeFile(file, Buffer.alloc(4096));
+    await runLocalCapability([
+      "video",
+      "describe",
+      "--file",
+      file,
+      "--model",
+      "moonshot/moonshot-video",
+    ]);
+    expect(describe).toHaveBeenCalled();
+  }));
+
+it("does not block a local CLI audio backend on an unused section request SecretRef", async () =>
+  withOpenClawTestState(
+    { env: { OPENCLAW_TEST_UNSET_SECTION_TOKEN: undefined } },
+    async (state) => {
+      vi.mocked(media.transcribeAudioFile).mockRestore();
+      const cfg: OpenClawConfig = {
+        agents: { entries: { ops: { agentDir: state.agentDir("ops") } } },
+        tools: {
+          media: {
+            audio: {
+              request: {
+                auth: {
+                  mode: "authorization-bearer",
+                  token: {
+                    source: "env",
+                    provider: "default",
+                    id: "OPENCLAW_TEST_UNSET_SECTION_TOKEN",
+                  },
+                },
+              },
+            },
+            models: [
+              {
+                type: "cli",
+                command: process.execPath,
+                args: ["-e", "console.log('local cli transcript')", "{{AttachmentPath}}"],
+                capabilities: ["audio"],
+              },
+            ],
+          },
+        },
+      };
+      setRuntimeConfigSnapshot(structuredClone(cfg), structuredClone(cfg));
+      vi.spyOn(commandSecretRequest, "callGatewaySecretsResolve").mockRejectedValue(
+        new Error("Offline fixture"),
+      );
+      const file = path.join(state.workspaceDir, "input.wav");
+      await writeFile(file, Buffer.alloc(4096));
+      await runLocalCapability(["audio", "transcribe", "--file", file]);
+      expect(vi.mocked(defaultRuntime.writeJson).mock.lastCall?.[0]).toEqual(
+        expect.objectContaining({
+          ok: true,
+          outputs: [{ path: file, text: "local cli transcript", kind: "audio.transcription" }],
+        }),
+      );
+    },
+  ));
 
 it.each([
   ["image", "generate", "--prompt", "a red square"],
