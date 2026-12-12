@@ -65,6 +65,7 @@ import {
 } from "./session-data-events.ts";
 import { SessionLineageOwner } from "./session-lineage.ts";
 import { SessionMutationOwner } from "./session-mutation-scope.ts";
+import { SidebarOtherAgentUnread } from "./sidebar-other-agent-unread.ts";
 import { SidebarOwnerSessionCounts } from "./sidebar-owner-session-counts.ts";
 
 /** Gateway-backed session-list and external-catalog data ownership. */
@@ -89,6 +90,21 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   presencePayload: PresencePayload | undefined;
   presenceInstanceId?: string;
   readonly ownerCounts = new SidebarOwnerSessionCounts(() => this.requestSessionDataUpdate());
+  private readonly otherAgentUnread = new SidebarOtherAgentUnread(() =>
+    this.requestSessionDataUpdate(),
+  );
+
+  otherAgentUnreadRows(agentId: string): readonly GatewaySessionRow[] | null {
+    return hasSidebarListFilter(this.inputs) ? null : this.otherAgentUnread.rowsForAgent(agentId);
+  }
+
+  observeOtherAgentSessionEvent(payload: unknown): void {
+    if (!this.active || !this.inputs.connected || hasSidebarListFilter(this.inputs)) {
+      return;
+    }
+    const defaultAgentId = this.context.agents.state.agentsList?.defaultId ?? null;
+    this.otherAgentUnread.observeEvent(payload, defaultAgentId);
+  }
 
   sessionResultsByAgent: Record<string, SessionsListResult> = {};
 
@@ -125,7 +141,12 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
   private gatewayConnectionRevision = 0;
   private gatewayClient: GatewayBrowserClient | null = null;
   private gatewayConnected = false;
+  private hasConnectedOnce = false;
+  private pendingOtherAgentUnreadReconnect = false;
+  private reconnectBaselineCanonicalRevision: number | null = null;
   private gatewayAvailable = false;
+  private otherAgentUnreadReconcileGeneration = 0;
+  private readonly otherAgentUnreadReconcilers = new Map<string, { dispose(): void }>();
   private readonly mutations = new SessionMutationOwner();
   private readonly lineage = new SessionLineageOwner(
     this,
@@ -160,7 +181,16 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     stops.push(
       sessions.subscribeCreated((key) => this.inputs.promoteCreatedSession(key)),
       subscribeSessionDataGatewayEvents(gateway, this),
-      subscribeSidebarAgentSessionCaches(agents, this, this.requestSessionDataUpdate),
+      subscribeSidebarAgentSessionCaches(agents, this, () => {
+        const roster = agents.state.agentsList;
+        if (roster) {
+          this.otherAgentUnread.pruneAgents(
+            new Set(roster.agents.map((agent) => normalizeAgentId(agent.id))),
+          );
+          this.maybeReconcileOtherAgentUnreadAfterReconnect();
+        }
+        this.requestSessionDataUpdate();
+      }),
       agentSelection.subscribe(() => this.synchronizeSessionScope()),
       subscribeSessionCatalogBrowserEvents((event) => {
         const { detail } = event as CustomEvent<CatalogSessionContinuedDetail>;
@@ -334,6 +364,8 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       return;
     }
     this.ownerCounts.dispose();
+    this.disposeOtherAgentUnreadReconcilers();
+    this.otherAgentUnread.clear();
     this.resetChildSessionState();
     this.retireFilteredSessions();
     this.sessionsSource = null;
@@ -343,7 +375,11 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     this.gatewaySource = null;
     this.gatewayClient = null;
     this.gatewayConnected = false;
+    this.hasConnectedOnce = false;
+    this.pendingOtherAgentUnreadReconnect = false;
+    this.reconnectBaselineCanonicalRevision = null;
     this.gatewayAvailable = false;
+    this.otherAgentUnreadReconcileGeneration += 1;
     this.agentSelectionSource = undefined;
     this.agentSelectionIntentRevision = undefined;
     this.sessionsLoading = false;
@@ -502,6 +538,9 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       this.clearSessionCache();
     }
     publishSidebarSessionList(this, { ...snapshot, ...presentation });
+    if (presentation.agentId && presentation.result) {
+      this.otherAgentUnread.observeAgentList(presentation.agentId, presentation.result);
+    }
     if (listErrorChanged) {
       this.sessionListError = listError;
     }
@@ -515,10 +554,12 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       this.mutations.retireDrafts();
       this.retireFilteredSessions();
       this.clearSessionCache();
+      this.otherAgentUnread.clear();
       this.sessionsSource = sessions;
       this.observedCanonicalListError = undefined;
     }
     this.updateSessions(sessions);
+    this.maybeReconcileOtherAgentUnreadAfterReconnect();
     if (this.context.gateway.snapshot.phase === "connected") {
       if (sourceChanged && hasSidebarListFilter(this.inputs)) {
         void this.scheduleSidebarSessions();
@@ -540,6 +581,11 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     const clientChanged = client !== this.gatewayClient;
     const sourceOrClientChanged = sessionSourceChanged || clientChanged;
     const connectionChanged = connected !== this.gatewayConnected;
+    const sameGatewayReconnected =
+      connected &&
+      !this.gatewayConnected &&
+      this.hasConnectedOnce &&
+      gateway === this.gatewaySource;
     const available = isGatewayAvailable(gateway.snapshot);
     const becameAvailable = available && !this.gatewayAvailable;
     this.gatewayAvailable = available;
@@ -560,11 +606,31 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
       this.mutations.retireDrafts();
     }
     this.ownerCounts.dispose();
+    this.disposeOtherAgentUnreadReconcilers();
+    this.otherAgentUnread.clear();
+    if (this.sessionsAgentId) {
+      const activeAgentId = normalizeAgentId(this.sessionsAgentId);
+      const activeResult = this.sessionResultsByAgent[activeAgentId];
+      this.sessionResultsByAgent = activeResult ? { [activeAgentId]: activeResult } : {};
+    } else {
+      this.sessionResultsByAgent = {};
+    }
     this.resetChildSessionState(true);
+    const gatewayObjectChanged = gateway !== this.gatewaySource;
     this.gatewaySource = gateway;
     this.gatewayConnectionRevision = gateway.connectionRevision;
     this.gatewayClient = client;
     this.gatewayConnected = connected;
+    if (gatewayObjectChanged) {
+      this.hasConnectedOnce = connected;
+      this.pendingOtherAgentUnreadReconnect = false;
+      this.reconnectBaselineCanonicalRevision = null;
+    } else if (!connected) {
+      this.pendingOtherAgentUnreadReconnect = false;
+      this.reconnectBaselineCanonicalRevision = null;
+    } else {
+      this.hasConnectedOnce = true;
+    }
     this.presenceInstanceId = client?.instanceId;
     if (!connected) {
       this.presencePayload = undefined;
@@ -584,6 +650,87 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     }
     if (connected && this.sessionsSource && hasSidebarListFilter(this.inputs)) {
       void this.scheduleSidebarSessions();
+    }
+    if (sameGatewayReconnected) {
+      this.pendingOtherAgentUnreadReconnect = true;
+      this.reconnectBaselineCanonicalRevision = this.context.sessions.canonicalListRevision;
+      this.maybeReconcileOtherAgentUnreadAfterReconnect();
+    }
+  }
+
+  private maybeReconcileOtherAgentUnreadAfterReconnect(): void {
+    if (
+      !this.pendingOtherAgentUnreadReconnect ||
+      !this.active ||
+      !this.gatewayConnected ||
+      this.inputs.sidebarAgentsMode !== "chip"
+    ) {
+      return;
+    }
+    const sessions = this.context.sessions;
+    const roster = this.context.agents.state.agentsList;
+    if (
+      !roster ||
+      !sessions.captureConnectionScope() ||
+      (this.reconnectBaselineCanonicalRevision !== null &&
+        sessions.canonicalListRevision === this.reconnectBaselineCanonicalRevision)
+    ) {
+      return;
+    }
+    this.pendingOtherAgentUnreadReconnect = false;
+    this.reconnectBaselineCanonicalRevision = null;
+    this.reconcileOtherAgentUnreadAfterReconnect(roster.agents);
+  }
+
+  private disposeOtherAgentUnreadReconcilers(): void {
+    this.otherAgentUnreadReconcileGeneration += 1;
+    for (const observation of this.otherAgentUnreadReconcilers.values()) {
+      observation.dispose();
+    }
+    this.otherAgentUnreadReconcilers.clear();
+  }
+
+  private disposeOtherAgentUnreadReconciler(agentId: string): void {
+    const observation = this.otherAgentUnreadReconcilers.get(agentId);
+    if (!observation) {
+      return;
+    }
+    this.otherAgentUnreadReconcilers.delete(agentId);
+    observation.dispose();
+  }
+
+  private reconcileOtherAgentUnreadAfterReconnect(agents: ReadonlyArray<{ id: string }>): void {
+    const sessions = this.context.sessions;
+    this.disposeOtherAgentUnreadReconcilers();
+    const generation = this.otherAgentUnreadReconcileGeneration;
+    const activeAgentId = normalizeAgentId(this.inputs.expandedAgentId());
+    const inactiveAgentIds = agents
+      .map((agent) => normalizeAgentId(agent.id))
+      .filter((id, index, all) => id !== activeAgentId && all.indexOf(id) === index);
+    for (const agentId of inactiveAgentIds) {
+      const scope = this.sessionListQuery(agentId);
+      const isCurrent = () =>
+        this.active &&
+        this.gatewayConnected &&
+        this.otherAgentUnreadReconcileGeneration === generation &&
+        this.context.sessions === sessions &&
+        this.inputs.sidebarAgentsMode === "chip";
+      let ready = false;
+      const observation = sessions.observeList(scope, (snapshot) => {
+        if (!ready || !isCurrent() || snapshot.loading || !snapshot.result) {
+          return;
+        }
+        this.otherAgentUnread.observeAgentList(agentId, snapshot.result);
+        this.disposeOtherAgentUnreadReconciler(agentId);
+        this.requestSessionDataUpdate();
+      });
+      if (!isCurrent()) {
+        observation.dispose();
+        return;
+      }
+      this.otherAgentUnreadReconcilers.set(agentId, observation);
+      ready = true;
+      void sessions.refreshList({ ...scope, force: true }).catch(() => undefined);
     }
   }
 
@@ -749,6 +896,7 @@ export class SessionDataOwner implements SessionCatalogDataOwner {
     // pending request from the retired view can repopulate its cleared rows.
     this.resetChildSessionState();
     this.sessionResultsByAgent = {};
+    this.otherAgentUnread.clear();
     if (!hasSidebarListFilter(this.inputs)) {
       const presentation = this.context.sessions.presentation;
       this.sessionsResult = presentation.resultCached ? null : presentation.result;
