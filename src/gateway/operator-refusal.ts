@@ -130,6 +130,11 @@ const refusalCauses = {
     why: "The automation’s original Gateway access wasn’t saved, so it can’t be checked.",
     nextStep: "Open it on the Automations page and enable it again while signed in.",
   },
+  "automation-edit-sign-in": {
+    why: "This chat can’t confirm the sign-in used to run it.",
+    nextStep:
+      "Sign in with that account and choose Edit on the Automations page. [Learn more](https://docs.openclaw.ai/automation/cron-jobs/troubleshooting#editing-an-automation-from-chat).",
+  },
   "automation-edit-chat-unrecorded": {
     why: "This automation isn’t linked to a chat for editing.",
     nextStep:
