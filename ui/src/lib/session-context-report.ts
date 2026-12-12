@@ -4,6 +4,7 @@ import { createChangeListeners } from "../../../src/shared/listeners.js";
 import { promptCacheHitRate } from "../../../src/shared/prompt-cache-hit-rate.js";
 import { gatewayPresentationScope } from "../app/gateway-presentation-scope.ts";
 import type { ApplicationGateway } from "../app/gateway.ts";
+import { retryControlUiImport } from "../app/stale-chunk-reload.ts";
 import { createGatewayConnectionLifecycle } from "./gateway-connection-lifecycle.ts";
 import { isRetryableGatewayReadError } from "./gateway-errors.ts";
 import { canCallGatewayMethod } from "./gateway-methods.ts";
@@ -19,6 +20,7 @@ type SessionContextReportTarget = {
   sessionId?: string;
   model?: string;
   provider?: string;
+  movedFrom?: { sessionKey: string; sessionId: string };
   used: number;
 };
 /** Lifetime spend for the bound session instance; the session row only carries the latest run. */
@@ -59,6 +61,8 @@ const keyFor = (target: SessionContextReportTarget) =>
     target.sessionId,
     target.model,
     target.provider,
+    target.movedFrom?.sessionKey,
+    target.movedFrom?.sessionId,
   ]);
 
 function createSessionContextReports(gateway: ApplicationGateway) {
@@ -116,26 +120,40 @@ function createSessionContextReports(gateway: ApplicationGateway) {
     // Usage accepts the stored key and agent separately; raw and literal rows can coexist.
     const sessionKey = target.sessionKey.trim();
     // One whole-history read serves the context breakdown and the session's total cost.
-    const promise = requestSessionUsage(
-      receipt.client,
-      {
-        range: "all",
-        timeZone: "utc",
-        scope: "instance",
-        agentId: target.agentId,
-      },
-      { key: sessionKey, includeContextWeight: true, signal: controller.signal },
-    )
-      .then((response): SessionContextReportOutcome => {
-        if (!current() || entry.target.used !== target.used) {
-          return "retired";
-        }
-        entry.retry.reset();
+    const read = (readKey: string) =>
+      requestSessionUsage(
+        receipt.client,
+        {
+          range: "all",
+          timeZone: "utc",
+          scope: "instance",
+          agentId: target.agentId,
+        },
+        { key: readKey, includeContextWeight: readKey === sessionKey, signal: controller.signal },
+      );
+    const promise = read(sessionKey)
+      .then(async (response): Promise<SessionContextReportOutcome> => {
         const row = response.sessions.find((item) =>
           areUiSessionKeysEquivalent(item.key, sessionKey),
         );
         const sameInstance = !target.sessionId || row?.sessionId === target.sessionId;
-        const usage = sameInstance ? row?.usage : undefined;
+        const own = sameInstance ? row?.usage : undefined;
+        const source = target.movedFrom;
+        const moved =
+          sameInstance && source
+            ? await retryControlUiImport(
+                () => import("./sessions/moved-usage.runtime.ts"),
+                controller.signal,
+              ).then(({ readMovedUsage }) =>
+                readMovedUsage(receipt.client, target, source, own, read, controller.signal),
+              )
+            : undefined;
+        if (!current() || entry.target.used !== target.used) {
+          return "retired";
+        }
+        entry.retry.reset();
+        const usage = moved?.usage ?? own;
+        const countersIncomplete = Boolean(response.partial || row?.computing || moved?.partial);
         const report = row?.contextWeight;
         const matches =
           report &&
@@ -148,10 +166,10 @@ function createSessionContextReports(gateway: ApplicationGateway) {
           cost: usage
             ? {
                 usd: usage.totalCost,
-                partial: Boolean(response.partial || row?.computing || usage.missingCostEntries),
+                partial: countersIncomplete || Boolean(usage.missingCostEntries),
                 unpriced: usage.totalCost === 0 && usage.missingCostEntries > 0,
                 // Unlike cost, a ratio of incomplete counters is no bound: withhold it.
-                cacheHitRate: response.partial || row?.computing ? null : promptCacheHitRate(usage),
+                cacheHitRate: countersIncomplete ? null : promptCacheHitRate(usage),
                 input: usage.input,
                 output: usage.output,
               }

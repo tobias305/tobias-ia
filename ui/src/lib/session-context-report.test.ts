@@ -352,6 +352,7 @@ it("reads the bound instance's lifetime cost, flagging lower bounds and unpriced
     output: 200,
     cacheRead: 3_000,
     cacheWrite: 0,
+    cacheUnmeasuredInput: 0,
   });
   const read = async (row: Record<string, unknown>, partial?: object) => {
     request.mockResolvedValueOnce({
@@ -397,4 +398,52 @@ it("reads the bound instance's lifetime cost, flagging lower bounds and unpriced
   expect(await read({ usage: usage(0, 3) })).toMatchObject({ unpriced: true });
   // A rotated instance's total belongs to that instance, not this chat.
   expect(await read({ sessionId: "previous", usage: usage(12) })).toBeNull();
+  // A copy that took a moved skill adds the original's spend; incomplete original counters give no ratio.
+  const original = { sessionKey: "agent:main:original", sessionId: "original-instance" };
+  const moved = { ...target, movedFrom: original };
+  store.watch(owner, moved);
+  await store.refresh(moved);
+  const earlier = { sessionKey: "agent:main:earlier", sessionId: "earlier-instance" };
+  const readMoved = async (originalRow: Record<string, unknown>, repeated = false) => {
+    const rows = [
+      { key: target.sessionKey, sessionId: target.sessionId, usage: usage(1) },
+      {
+        key: original.sessionKey,
+        sessionId: original.sessionId,
+        ...originalRow,
+        movedRunId: repeated ? "stock-check" : undefined,
+        forkSource: earlier,
+      },
+      {
+        key: earlier.sessionKey,
+        sessionId: earlier.sessionId,
+        usage: usage(0.5),
+        movedRunId: "shelf-audit",
+        forkSource: original,
+      },
+    ];
+    request.mockImplementation((method, params) => {
+      const row = rows.find((item) => item.key === asNullableObjectRecord(params)?.key);
+      return method === "sessions.describe" ? { session: row } : { sessions: row ? [row] : [] };
+    });
+    await store.refresh(moved);
+    return store.get(moved).cost;
+  };
+  expect(await readMoved({ usage: usage(2) })).toMatchObject({ usd: 3, cacheHitRate: 0.75 });
+  expect(await readMoved({ usage: usage(2) }, true)).toMatchObject({
+    usd: 3.5,
+    input: 3000,
+    output: 600,
+    partial: false,
+    cacheHitRate: 0.75,
+  });
+  expect(await readMoved({ usage: usage(9), sessionId: "rotated" }, true)).toMatchObject({
+    usd: 1,
+    partial: true,
+    cacheHitRate: null,
+  });
+  expect(await readMoved({ usage: usage(2), computing: true })).toMatchObject({
+    partial: true,
+    cacheHitRate: null,
+  });
 });

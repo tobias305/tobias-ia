@@ -1,4 +1,4 @@
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { ElapsedTime } from "../../../components/elapsed-time.tsx";
 import { Icon } from "../../../components/solid/icon.tsx";
 import { useScrollState } from "../../../components/solid/scroll-state.ts";
@@ -12,6 +12,7 @@ import {
   type DetailsSubagent as Subagent,
   type DetailsSubagents,
 } from "../chat-details-snapshot.ts";
+import "./chat-details-processes.css";
 import "./chat-details-subagents.css";
 import { SubagentAvatarBadge } from "./chat-subagent-badge.tsx";
 
@@ -31,6 +32,7 @@ export type ChatDetailsSubagentsProps = {
   onOpenSubagent: (key: string) => void;
   /** Must request the collection explicitly, clearing any previously selected child. */
   onOpenSubagents: () => void;
+  onStopSubagent?: (key: string) => Promise<boolean>;
 };
 
 const STATUS_KEYS = {
@@ -69,8 +71,14 @@ function SubagentAvatar(props: { row: Subagent; summary?: boolean }) {
 
 function SubagentRow(props: ChatDetailsSubagentsProps & { row: Subagent }) {
   const nameOverflow = useScrollState(true, false);
+  const [stopping, setStopping] = createSignal(false);
+  const canStop = () => Boolean(props.onStopSubagent) && isWorking(props.row);
   return (
-    <div role="listitem">
+    <div
+      role="listitem"
+      class="chat-details-subagents__item"
+      data-actionable={canStop() ? "" : undefined}
+    >
       <button
         type="button"
         class={[
@@ -109,6 +117,25 @@ function SubagentRow(props: ChatDetailsSubagentsProps & { row: Subagent }) {
           <Icon name="chevronRight" class="chat-details-subagents__chevron" />
         </Show>
       </button>
+      <Show when={canStop()}>
+        <button
+          type="button"
+          class="chat-details-processes__action chat-details-processes__stop"
+          aria-label={t("chat.subagentsPanel.stop", { name: props.row.label })}
+          title={t("chat.subagentsPanel.stop", { name: props.row.label })}
+          disabled={stopping()}
+          onClick={() => {
+            setStopping(true);
+            void props.onStopSubagent?.(props.row.key).then((stopped) => {
+              if (!stopped) {
+                setStopping(false);
+              }
+            });
+          }}
+        >
+          <Icon name="stop" />
+        </button>
+      </Show>
     </div>
   );
 }
