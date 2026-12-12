@@ -55,7 +55,10 @@ import {
   proveWorkerOwnedIncrementalWorkspace,
   proveWorkerOwnedArchive,
 } from "./local-workspace-incremental.test-support.js";
-import { withLocalWorkspaceProjection } from "./local-workspace-projection.js";
+import {
+  withLocalWorkspaceProjection,
+  withSettledLocalWorkspace,
+} from "./local-workspace-projection.js";
 import { registerLocalWorkspaceReconciliationTests } from "./local-workspace-reconciliation.test-support.js";
 import { proveRejectedWorkspaceCheckpoint } from "./local-workspace-recovery.test-support.js";
 import {
@@ -198,6 +201,21 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
+it("keeps projection-free settlement independent of runtime config", async () => {
+  await archiveFixture();
+  expect(await readProjection()).toBeUndefined();
+  clearRuntimeConfigSnapshot();
+  const source = await withSettledLocalWorkspace(
+    { worktree: owner.worktree, assertCurrent: owner.assertCurrent, retireRuntime: "archive" },
+    async (custody) => {
+      expect(custody?.worktreeId).toBe(owner.worktree.id);
+      return await readText(canonical, "source.txt");
+    },
+  );
+  expect(source).toBe("original\n");
+  expect(await readProjection()).toBeUndefined();
+});
+
 it("checkpoints sandbox file writes once", () => proveSandboxMutationCheckpoints(owner));
 
 registerSandboxCheckpointTests(() => owner, checkpointLog);
@@ -233,9 +251,46 @@ it.each(["read", "observation", "cancel"] as const)(
 it("joins waiting sandbox checkpoints across handles without losing later writes", ({ signal }) =>
   proveSharedSandboxCheckpoints(owner, signal));
 
-it.each([false, true])(
-  "recovers an oversized artifact before sandbox preparation (EXDEV: %s)",
-  async (crossDevice) => {
+it("skips oversized files and recovers an unstaged checkpoint before the next command", async () => {
+  await archiveFixture();
+  const { proveOversizedWorkspaceOmission } =
+    await import("./local-workspace-recovery.test-support.js");
+  await proveOversizedWorkspaceOmission({ owner, canonical, stateRoot });
+});
+
+it("reports omissions first observed by publication settlement", async () => {
+  await archiveFixture();
+  const { provePublicationWorkspaceOmission } =
+    await import("./local-workspace-recovery.test-support.js");
+  await provePublicationWorkspaceOmission({ owner, canonical, stateRoot });
+});
+
+it("clears unchanged workspace omissions with one persisted report operation", async () => {
+  await archiveFixture();
+  const { proveUnchangedWorkspaceOmissionClear } =
+    await import("./local-workspace-recovery.test-support.js");
+  await proveUnchangedWorkspaceOmissionClear({ owner, canonical, stateRoot });
+});
+
+it("reports a new omission after identical accepted bytes shrink and regrow", async () => {
+  await archiveFixture();
+  const { proveRecurrentWorkspaceOmission } =
+    await import("./local-workspace-recovery.test-support.js");
+  await proveRecurrentWorkspaceOmission({ owner, canonical, stateRoot });
+});
+
+it("settles host omissions truthfully and retains an accepted ancestor in CAS", async () => {
+  await archiveFixture();
+  const { proveHostWorkspaceOmission } = await import("./local-workspace-recovery.test-support.js");
+  await proveHostWorkspaceOmission({ owner, canonical, stateRoot });
+});
+
+it.each([
+  { settled: false, crossDevice: false },
+  { settled: true, crossDevice: true },
+])(
+  "recovers an oversized artifact (settled: $settled, EXDEV: $crossDevice)",
+  async ({ settled, crossDevice }) => {
     await archiveFixture();
     if (crossDevice) {
       const openRoot = fsSafe.root;
@@ -253,7 +308,7 @@ it.each([false, true])(
     }
     const { proveOversizedWorkspaceRecovery } =
       await import("./local-workspace-recovery.test-support.js");
-    await proveOversizedWorkspaceRecovery({ owner, canonical, stateRoot });
+    await proveOversizedWorkspaceRecovery({ owner, canonical, stateRoot, settled });
   },
 );
 

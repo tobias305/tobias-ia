@@ -16,9 +16,11 @@ import type {
   ManagedWorktreeRecord,
   WorktreeWorkerAuthority,
 } from "../../agents/worktrees/types.js";
+import { captureRuntimeConfigAsyncReader, getRuntimeConfigSnapshot } from "../../config/config.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
 import { patchSessionEntryCore } from "../../config/sessions/session-accessor.sqlite-entry.js";
+import { bindSessionTranscriptWriteScope } from "../../config/sessions/session-accessor.transcript-target.js";
 import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
 import { captureSessionEntryMetadataRead } from "../../config/sessions/session-entry-source-authority.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -28,6 +30,7 @@ import { isPathInside } from "../../infra/path-guards.js";
 import { registerOpenClawAgentDatabaseAsyncResource } from "../../state/openclaw-agent-db-resources.js";
 import { executeExistingOpenClawStateRead } from "../../state/openclaw-state-db-readonly.js";
 import { OpenClawStateLeaseError } from "../../state/openclaw-state-lease-error.js";
+import { createWorkerWorkspaceConflictTranscriptHandlers } from "../worker-workspace-conflict-transcript.js";
 import { localWorkspaceProjectionPath } from "./local-workspace-checkout.js";
 import { removeLocalWorkspaceCheckpointCapture } from "./local-workspace-checkpoint.js";
 import { finishLocalWorkspaceHandoff } from "./local-workspace-handoff.js";
@@ -192,6 +195,9 @@ export async function withSettledLocalWorkspace<T>(
   },
   operation: (custody?: LocalWorkspaceCustody) => Promise<T>,
 ): Promise<T> {
+  const runtimeConfig = getRuntimeConfigSnapshot();
+  const sessionStore = runtimeConfig?.session?.store;
+  const readConfig = runtimeConfig ? undefined : captureRuntimeConfigAsyncReader();
   const context = captureWorktreeRunEndContext(params.env ?? process.env);
   const env = { ...(params.env ?? process.env), ...context.environment };
   const persistentRetirements: Array<{ finish: () => Promise<void> }> = [];
@@ -296,6 +302,46 @@ export async function withSettledLocalWorkspace<T>(
           assertWorktreeCurrent();
         },
       };
+      const transcriptScope = {
+        agentId: owner.agentId,
+        sessionKey: owner.sessionKey,
+        storePath: resolveSessionStorePathCore(
+          readConfig ? (await readConfig()).session?.store : sessionStore,
+          { agentId: owner.agentId, env },
+        ),
+        env,
+      };
+      const transcriptTarget = await withSessionEntryReadOnlyInWorker(
+        {
+          ...transcriptScope,
+          projection: "list",
+          hydrateSkillPromptRefs: false,
+          readConsistency: "latest",
+        },
+        owner.assertCurrent,
+        async (read, source) => {
+          if (!read.ok) {
+            throw read.error;
+          }
+          return read.value
+            ? bindSessionTranscriptWriteScope(
+                {
+                  ...transcriptScope,
+                  ...(source.scope && {
+                    storePath: source.scope.storePath,
+                    env: source.scope.env,
+                  }),
+                },
+                read.value,
+                owner,
+              )
+            : undefined;
+        },
+      );
+      owner.reportNote = createWorkerWorkspaceConflictTranscriptHandlers(
+        transcriptTarget,
+        owner.assertCurrent,
+      ).reportNote;
       return await runLocalWorkspaceProjection(
         owner,
         store,
@@ -639,6 +685,10 @@ export async function resolveLocalWorkspaceOwner(params: {
         predicates: [{ kind: "live-binding", record: worktree }],
       },
       env,
+      reportNote: createWorkerWorkspaceConflictTranscriptHandlers(
+        bindSessionTranscriptWriteScope(scope, entry),
+        assertCurrent,
+      ).reportNote,
       [Symbol.dispose]: release,
     };
     if (entry.localWorkspaceHandoff) {
