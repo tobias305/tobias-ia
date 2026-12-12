@@ -1,5 +1,6 @@
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
+import path from "node:path";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { SUPPORTED_NODE_VERSIONS } from "../../../node-version.mjs";
 import { resolveNodeStartupTlsEnvironment } from "../../bootstrap/node-startup-env.js";
@@ -13,11 +14,22 @@ import { resolveFutureConfigActionBlock } from "../../config/future-version-guar
 import { readConfigFileSnapshotForWrite } from "../../config/io.js";
 import { replaceConfigFile } from "../../config/mutate.js";
 import { resolveGatewayPort } from "../../config/paths.js";
+import { stateDirectoryEnvironmentKeys } from "../../config/state-dir.js";
 import type { ConfigFileSnapshot } from "../../config/types.js";
+import { normalizeWindowsTaskIdentity } from "../../daemon/constants.js";
 import {
   installDurableServiceCli,
   isDisposableEntrypoint,
 } from "../../daemon/durable-service-entrypoint.js";
+import {
+  buildGatewayInstallEntrypointCandidates,
+  resolveGatewayInstallEntrypoint,
+} from "../../daemon/gateway-entrypoint.js";
+import {
+  readServiceHeapExecArgv,
+  resolveGatewayHeapNodeOptions,
+} from "../../daemon/gateway-heap.js";
+import { hasOtherWindowsServiceBindings } from "../../daemon/inspect.js";
 import { OPENCLAW_WRAPPER_ENV_KEY, resolveOpenClawWrapperPath } from "../../daemon/program-args.js";
 import { isNodeRuntime } from "../../daemon/runtime-binary.js";
 import {
@@ -29,13 +41,28 @@ import {
   withDaemonRuntimePinMigration,
   readDaemonRuntimePinForInstall,
 } from "../../daemon/runtime-pin-state.js";
+import {
+  readScheduledTaskCommand,
+  resolveStartupEntryPaths,
+  resolveTaskName,
+  resolveTaskScriptPath,
+} from "../../daemon/schtasks-layout.js";
+import {
+  isScheduledTaskDefinitionAbsent,
+  probeScheduledTaskState,
+  probeScheduledTaskUpdateAccess,
+} from "../../daemon/schtasks-state-probe.js";
 import { readEmbeddedGatewayToken } from "../../daemon/service-audit.js";
 import { mergeGatewayServiceEnv } from "../../daemon/service-env-merge.js";
 import {
   sanitizeServiceInspectionError,
   ServiceStartRefusalError,
 } from "../../daemon/service-inspection-error.js";
-import { resolveServiceEntrypoint } from "../../daemon/service-layout.js";
+import {
+  gatewayServiceCommandMatchesRoot,
+  resolveServiceEntrypoint,
+  resolveServiceEntrypointIndex,
+} from "../../daemon/service-layout.js";
 import { reconcileGatewayServiceDefinition } from "../../daemon/service-reconciliation.js";
 import type {
   GatewayServiceDefinitionBackupReceipt,
@@ -52,6 +79,7 @@ import {
 import {
   resolveGatewayService,
   stageGatewayBunLaunchAgent,
+  stageWindowsInstallerGatewayEntrypoint,
   type GatewayServiceCommandConfig,
 } from "../../daemon/service.js";
 import { isNonFatalSystemdInstallProbeError } from "../../daemon/systemd-exec.js";
@@ -62,7 +90,7 @@ import {
   isLoopbackHost,
   resolveGatewayBindHost,
 } from "../../gateway/net.js";
-import { isTruthyEnvValue } from "../../infra/env.js";
+import { isTruthyEnvValue, normalizeEnv } from "../../infra/env.js";
 import { hasErrnoCode, isMissingPathError } from "../../infra/errno.js";
 import {
   isDangerousHostEnvOverrideVarName,
@@ -70,12 +98,16 @@ import {
   normalizeEnvVarKey,
 } from "../../infra/host-env-security.js";
 import { resolveOpenClawPackageRoot } from "../../infra/openclaw-root.js";
+import { isPathInside } from "../../infra/path-guards.js";
+import { resolveEnvironmentValue } from "../../infra/process-env.js";
 import { parseTcpPort } from "../../infra/tcp-port.js";
+import { spawnCommand } from "../../process/exec-spawn.js";
 import { defaultRuntime } from "../../runtime.js";
 import { omitSecretEgressProxyEnvironment } from "../../secrets/egress-proxy/environment.js";
 import { createLazyPromise } from "../../shared/lazy-promise.js";
 import { formatCliCommand } from "../command-format.js";
 import { formatInvalidConfigPort, formatInvalidPortOption } from "../error-format.js";
+import { isForegroundGatewayRunArgv } from "../gateway-run-argv.js";
 import { assertExpectedRuntimePin, resolveRestoreServiceCli } from "./install-restore-cli.js";
 import { buildDaemonServiceSnapshot, installDaemonServiceAndEmit } from "./response.js";
 import { createDaemonInstallActionContext, resolveDaemonInstallBlockMessage } from "./shared.js";
@@ -144,6 +176,216 @@ export function mergeInstallInvocationEnv(params: {
     ...preservedServiceEnv,
     ...currentEnv,
   };
+}
+
+export async function runInstallerDisabledGatewayRefresh(previousRoot: string) {
+  if (process.platform !== "win32") {
+    throw new Error("Installer disabled-task refresh requires Windows.");
+  }
+  const npmRoot = await fs.realpath(previousRoot);
+  const invokingEnv = { ...process.env };
+  const taskName = resolveTaskName(invokingEnv);
+  const launchers = new Map<string, string>();
+  let savedScript:
+    | { edit: (index: number, replacement: string) => string; externalRedirection: boolean }
+    | undefined;
+  const command = await readScheduledTaskCommand(invokingEnv, {
+    requireLoaded: true,
+    onLauncherContent: (content, file) => launchers.set(file, content),
+    onScriptCommand: (edit, externalRedirection) => {
+      savedScript = { edit, externalRedirection };
+    },
+  });
+  const root = await resolveOpenClawPackageRoot({ moduleUrl: import.meta.url });
+  if (!root) {
+    throw new Error("Could not locate the candidate Git installation.");
+  }
+  if (
+    command &&
+    !command.startupEntryPaths?.length &&
+    probeScheduledTaskUpdateAccess(taskName, undefined, {
+      requireCallerPrincipal: true,
+    }).status !== "allowed"
+  ) {
+    throw new Error("The saved Gateway task principal could not be verified.");
+  }
+  const savedEnv = mergeGatewayServiceEnv(invokingEnv, command);
+  const savedTask = normalizeOptionalString(
+    resolveEnvironmentValue(command?.environment, "OPENCLAW_WINDOWS_TASK_NAME", "win32"),
+  );
+  if (
+    savedTask &&
+    normalizeWindowsTaskIdentity(savedTask) !== normalizeWindowsTaskIdentity(taskName)
+  ) {
+    throw new Error("The saved Gateway scope could not be verified for candidate Doctor.");
+  }
+  savedEnv.OPENCLAW_WINDOWS_TASK_NAME = savedTask ?? taskName;
+  const blocked =
+    resolveDaemonInstallBlockMessage("gateway") ??
+    resolveDaemonInstallBlockMessage("gateway", savedEnv);
+  if (blocked) {
+    throw new Error(blocked);
+  }
+  if (
+    [savedEnv.OPENCLAW_STATE_DIR, savedEnv.OPENCLAW_CONFIG_PATH, command?.workingDirectory].some(
+      (value) =>
+        value && !/^~(?:[\\/]|$)/u.test(value) && path.resolve(value) !== path.normalize(value),
+    )
+  ) {
+    throw new Error("The saved Gateway scope could not be verified for candidate Doctor.");
+  }
+  await spawnCommand(
+    [
+      command?.programArguments[0] ?? process.execPath,
+      path.join(root, "openclaw.mjs"),
+      "doctor",
+      "--fix",
+      "--non-interactive",
+    ],
+    {
+      baseEnv: savedEnv,
+      cwd: command?.workingDirectory,
+      stdin: "ignore",
+      stdout: "inherit",
+      stderr: "inherit",
+    },
+  );
+  const noOtherBindings = async () =>
+    !(await hasOtherWindowsServiceBindings(invokingEnv, taskName));
+  if (!command) {
+    return (
+      (await isScheduledTaskDefinitionAbsent({
+        taskName,
+        resolveDefinitionPaths: () => [
+          resolveTaskScriptPath(invokingEnv),
+          ...resolveStartupEntryPaths(invokingEnv),
+        ],
+      })) && noOtherBindings()
+    );
+  }
+  if (!savedScript || command.startupEntryPaths?.length) {
+    return false;
+  }
+  const task = probeScheduledTaskState(taskName);
+  if (task.status !== "found" || typeof task.enabled !== "boolean") {
+    return false;
+  }
+  const { programArguments, sourcePath, workingDirectory } = command;
+  const entryIndex = resolveServiceEntrypointIndex(programArguments);
+  if (!entryIndex || !isForegroundGatewayRunArgv(programArguments.slice(entryIndex - 1))) {
+    return false;
+  }
+  const matches = await gatewayServiceCommandMatchesRoot(npmRoot, command);
+  if (matches === null || (matches && task.enabled)) {
+    return false;
+  }
+  const oldEntry = programArguments[entryIndex]!;
+  const runner = programArguments[0]!;
+  const nodeOptions = resolveEnvironmentValue(command.environment, "NODE_OPTIONS", "win32") ?? "";
+  const replacement = await resolveGatewayInstallEntrypoint(root);
+  if (
+    !replacement ||
+    !(await fs.stat(replacement)).isFile() ||
+    savedScript.externalRedirection ||
+    readServiceHeapExecArgv(programArguments).join(" ") !==
+      programArguments.slice(1, entryIndex).join(" ") ||
+    resolveGatewayHeapNodeOptions(nodeOptions) !== nodeOptions ||
+    [oldEntry, runner].some((value) => path.resolve(value) !== path.normalize(value))
+  ) {
+    return false;
+  }
+  for (const file of new Set([
+    replacement,
+    runner,
+    workingDirectory,
+    task.actions?.[0]?.workingDirectory,
+    ...launchers.keys(),
+  ])) {
+    if (file && (isPathInside(npmRoot, file) || isPathInside(npmRoot, await fs.realpath(file)))) {
+      return false;
+    }
+  }
+  if (!matches) {
+    return !path.relative(oldEntry, replacement) && noOtherBindings();
+  }
+  const oldPhysical = await fs.realpath(oldEntry);
+  if (
+    !sourcePath ||
+    !buildGatewayInstallEntrypointCandidates(npmRoot).some(
+      (file) => !path.relative(file, oldPhysical),
+    )
+  ) {
+    return false;
+  }
+
+  const content = savedScript.edit(entryIndex, replacement);
+  const { installDatabaseProcessRole } =
+    await import("../../infra/database-engine/admission-scope.js");
+  const { ensureOpenClawExecMarkerOnProcess } = await import("../../infra/openclaw-exec-env.js");
+  const { loadWorkspaceDotEnvFile, loadGlobalRuntimeDotEnvFiles } =
+    await import("../../infra/dotenv.js");
+  const { ensureConfigReady } = await import("../program/config-guard.js");
+  const { runCliWithExitFinalization } = await import("../one-shot-exit.js");
+  const { withCliCommandCleanup, withCliProcessScope } =
+    await import("../runtime-cleanup-scope.js");
+  const { closeCliResources } = await import("../runtime-cleanup.js");
+  installDatabaseProcessRole("cli-oneshot");
+  ensureOpenClawExecMarkerOnProcess();
+  for (const key of [
+    ...stateDirectoryEnvironmentKeys,
+    "OPENCLAW_CONFIG_PATH",
+    "OPENCLAW_WINDOWS_TASK_NAME",
+  ]) {
+    if (savedEnv[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = savedEnv[key];
+    }
+  }
+  if (workingDirectory) {
+    loadWorkspaceDotEnvFile(path.join(workingDirectory, ".env"));
+  }
+  loadGlobalRuntimeDotEnvFiles({ env: process.env });
+  normalizeEnv();
+  const env = { ...process.env, OPENCLAW_TASK_SCRIPT: sourcePath };
+  let mayRetire = false;
+  await runCliWithExitFinalization({
+    run: () =>
+      withCliProcessScope(() =>
+        withCliCommandCleanup(false, async (cleanup) => {
+          try {
+            await ensureConfigReady({
+              runtime: defaultRuntime,
+              commandPath: ["gateway", "install"],
+              validateConfigOnly: true,
+            });
+            const staged = await stageWindowsInstallerGatewayEntrypoint({
+              env,
+              previousRoot: npmRoot,
+              command: { ...command, sourcePath },
+              launchers,
+              entryIndex,
+              replacement,
+              content,
+            });
+            mayRetire = Boolean(
+              staged && (!staged.pin || !isPathInside(npmRoot, await fs.realpath(staged.pin.path))),
+            );
+          } finally {
+            try {
+              await closeCliResources(cleanup);
+            } finally {
+              await cleanup?.pluginResources?.release();
+            }
+          }
+        }),
+      ),
+    onError: (error) => {
+      defaultRuntime.error(String(error));
+      process.exitCode = 1;
+    },
+  });
+  return mayRetire && !process.exitCode && noOtherBindings();
 }
 
 /** Install or refresh the managed Gateway service. */
