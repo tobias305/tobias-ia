@@ -257,6 +257,7 @@ openclaw secrets apply --from /tmp/openclaw-secrets-plan.json --json
 What `apply` may update:
 
 - `openclaw.json` (SecretRef targets + provider upserts/deletes)
+- matching `.bak*` config backups, including backups of active `$include` files, to remove plaintext at migrated credential paths
 - auth profile store (explicit targets and provider-target scrubbing of profiles with valid replacement refs)
 - legacy `auth.json` residues
 - `.env` files in the effective state and active-config directories, for known secret keys whose values were migrated
@@ -265,7 +266,13 @@ Plan contract details (allowed target paths, validation rules, failure semantics
 
 ### Why no rollback backups
 
-`secrets apply` intentionally does not write rollback backups containing old plaintext values. Safety comes from strict preflight plus atomic-ish apply, with best-effort in-memory restore on failure.
+After a successful `secrets apply`, config `.bak*` backups no longer contain plaintext at the plan's migrated credential paths. Apply scrubs existing backup files before saving the config, and the normal config writer stages the new backup with those fields removed before rotating recovery history. Unrelated backup data is preserved. Reapplying a plan also cleans matching backup residue when the active config already uses SecretRefs. Normal config writes still rotate their backups.
+
+Safety comes from strict preflight plus atomic file replacement, with best-effort in-memory restore on failure. Backup cleanup failures fail the apply instead of reporting success; backup fields already scrubbed stay scrubbed. Dry-run performs the same backup containment checks as apply. Changed JSON5 backups are rewritten as JSON, so their comments and formatting are not retained. A rewrite containing an integer outside JavaScript's safe-integer range is refused before mutation rather than rounding an identifier; use a lossless editor to convert large identifiers to strings before retrying.
+
+`secrets audit` also scans these backups for plaintext without resolving historical SecretRefs or loading plugins selected only by a backup. Backup credential discovery uses bundled contracts or plugin origins trusted by the live config, and reuses Doctor's supported credential-path migrations without changing unrelated backup settings. Explicitly selected credentials are scrubbed even when audit's header-name heuristic does not flag them.
+
+Unreadable or malformed backups produce an incomplete-audit finding naming the failed check and recovery step, not a clean result. Archives such as `openclaw.json.bak.tgz` are preserved: apply warns that they were not inspected, and audit reports an incomplete inspection. Inspect those archives separately. Separate snapshots such as `.pre-update` and copies outside these config backup siblings are not scrubbed by apply.
 
 <a id="example" />
 

@@ -1,4 +1,5 @@
 /** Tests secrets apply dry-run/write behavior across config and auth stores. */
+import fsNode from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { expectDefined } from "@openclaw/normalization-core";
@@ -32,6 +33,7 @@ import {
 import { getRuntimeAuthProfileStoreSnapshot } from "../agents/auth-profiles/store.js";
 import type { AuthProfileStore } from "../agents/auth-profiles/types.js";
 import { resolveSecretInputRef, type SecretRef } from "../config/types.secrets.js";
+import { listDirectoryTreeStrict } from "../infra/directory-walk.js";
 import * as pluginManifestRegistry from "../plugins/manifest-registry.js";
 import {
   closeOpenClawAgentDatabasesAsync,
@@ -204,7 +206,7 @@ describe("secrets apply", () => {
     writeStore(createAuthProfileStoreFixture(profiles));
   const readJsonFile = async (filePath: string) =>
     JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
-  const readText = (filePath: string) => fs.readFile(filePath, "utf8");
+  const readText = (filePath: string | URL) => fs.readFile(filePath, "utf8");
   const apiKey = (key: string) => ({ type: "api_key" as const, provider: "openai", key });
   const persisted = (agentDir = fixture.agentDir) => ({
     credentials: readPersistedAuthProfileStoreRaw(agentDir),
@@ -271,6 +273,444 @@ describe("secrets apply", () => {
     closeOpenClawAgentDatabasesForTest();
     closeOpenClawStateDatabaseForTest();
     vi.unstubAllEnvs();
+  });
+
+  const providerPlan = () => targetPlan(createOpenAiProviderTarget());
+  const providerConfig = (apiKeyValue: unknown) => ({
+    models: { providers: { openai: createOpenAiProviderConfig(apiKeyValue) } },
+  });
+  const selectedKey = (keyPath: string, type = keyPath): Target => ({
+    path: keyPath,
+    type,
+    ref: OPENAI_API_KEY_ENV_REF,
+  });
+
+  it.each([false, true])(
+    "scrubs a released 2026.7.1 backup without migrating unrelated settings (defaults include: %s)",
+    async (included) => {
+      const authored = await readText(
+        new URL(
+          included
+            ? "./test-fixtures/config-defaults-2026.7.1.json"
+            : "./test-fixtures/config-backup-2026.7.1.json",
+          import.meta.url,
+        ),
+      );
+      const raw = included ? JSON.stringify(JSON.parse(authored).agents.defaults) : authored;
+      const expected = JSON.parse(raw);
+      const memory = included ? expected.memorySearch : expected.agents.list[0].memorySearch;
+      const sourcePath = included
+        ? path.join(fixture.stateDir, "defaults.json")
+        : fixture.configPath;
+      if (included) {
+        await writeJsonFile(sourcePath, { userTimezone: "UTC" });
+      }
+      await writeConfig(
+        included
+          ? { agents: { defaults: { $include: "defaults.json" } }, memory: { search: memory } }
+          : { agents: { entries: { main: { memory: { search: memory } } } } },
+      );
+      const backupPath = sourcePath + ".bak.manual";
+      await fs.writeFile(backupPath, raw);
+      const target = included
+        ? selectedKey("memory.search.remote.apiKey")
+        : selectedKey(
+            "agents.entries.main.memory.search.remote.apiKey",
+            "agents.entries.*.memory.search.remote.apiKey",
+          );
+      const plan = targetPlan(target);
+      await apply(plan, false);
+      expect(await readText(backupPath)).toBe(raw);
+
+      await apply(plan);
+
+      delete memory.remote.apiKey;
+      expect(await readJsonFile(backupPath)).toEqual(expected);
+      expect(await readJsonFile(fixture.configPath)).toHaveProperty(
+        target.path,
+        OPENAI_API_KEY_ENV_REF,
+      );
+      const after = await readText(backupPath);
+      await apply(plan);
+      expect(await readText(backupPath)).toBe(after);
+    },
+  );
+
+  it("scrubs shadowed defaults, a residual roster and retired TTS without removing current refs", async () => {
+    const memory = { search: { remote: { apiKey: OPENAI_API_KEY_ENV_REF } } };
+    const entries = { main: { memory } };
+    const tts = { providers: { openai: { apiKey: OPENAI_API_KEY_ENV_REF } } };
+    await writeConfig({ memory, agents: { entries }, tts });
+    const backup = `${fixture.configPath}.bak.manual`;
+    const expected = JSON.parse(
+      await readText(new URL("./test-fixtures/config-defaults-2026.7.1.json", import.meta.url)),
+    );
+    expected.memory = memory;
+    expected.agents.entries = entries;
+    expected.agents.list = [
+      { id: "main", memorySearch: { remote: { apiKey: "synthetic-roster" } } },
+    ];
+    expected.tts = tts;
+    expected.messages = { tts: { openai: { apiKey: "synthetic-tts" } } };
+    await writeJsonFile(backup, expected);
+
+    await apply(
+      targetPlan(
+        selectedKey("memory.search.remote.apiKey"),
+        selectedKey(
+          "agents.entries.main.memory.search.remote.apiKey",
+          "agents.entries.*.memory.search.remote.apiKey",
+        ),
+        selectedKey("tts.providers.openai.apiKey", "tts.providers.*.apiKey"),
+      ),
+    );
+
+    delete expected.agents.defaults.memorySearch.remote.apiKey;
+    delete expected.agents.list[0].memorySearch.remote.apiKey;
+    delete expected.messages.tts.openai.apiKey;
+    expect(await readJsonFile(backup)).toEqual(expected);
+  });
+
+  async function seedBackupHistory(included: boolean) {
+    const plaintext = "synthetic-migrated-backup-key";
+    const models = { providers: { openai: createOpenAiProviderConfig(plaintext) } };
+    const sourcePath = included
+      ? path.join(fixture.stateDir, "shared", "providers.json")
+      : fixture.configPath;
+    const source = included ? models : { models };
+    if (included) {
+      await fs.mkdir(path.dirname(sourcePath));
+      await writeConfig({ models: { $include: "shared/providers.json" } });
+    }
+    await writeJsonFile(sourcePath, source);
+    if (included) {
+      await fs.chmod(sourcePath, 0o600);
+    }
+    const backupPaths = [".bak", ".bak.1", ".bak.2", ".bak.3", ".bak.4"].map(
+      (suffix) => `${sourcePath}${suffix}`,
+    );
+    for (const [index, file] of backupPaths.entries()) {
+      await writeJsonFile(file, { ...source, gateway: { port: 19000 + index } });
+    }
+    return { sourcePath, source, backupPaths, plaintext };
+  }
+
+  it.each([false, true])(
+    "removes migrated plaintext from every backup generation (include: %s)",
+    async (included) => {
+      const { sourcePath, source, backupPaths, plaintext } = await seedBackupHistory(included);
+      const plan = providerPlan();
+      const archivePath = `${sourcePath}.bak.archive`;
+      await fs.mkdir(archivePath);
+      await fs.writeFile(path.join(archivePath, "operator-note"), "retain this directory");
+      const before = await Promise.all(backupPaths.map(readText));
+      await apply(plan, false);
+      expect(await Promise.all(backupPaths.map(readText))).toEqual(before);
+
+      await apply(plan);
+
+      expect(await readJsonFile(sourcePath)).toHaveProperty(
+        included ? "providers.openai.apiKey" : "models.providers.openai.apiKey",
+        OPENAI_API_KEY_ENV_REF,
+      );
+      for (const entry of await listDirectoryTreeStrict(fixture.stateDir)) {
+        if (entry.dirent.isFile()) {
+          const filePath = path.join(fixture.stateDir, entry.relativePath);
+          expect(await readText(filePath), filePath).not.toContain(plaintext);
+        }
+      }
+      expect(await readJsonFile(`${sourcePath}.bak.1`)).toHaveProperty("gateway.port", 19000);
+      expect(await readJsonFile(`${sourcePath}.bak.4`)).toHaveProperty("gateway.port", 19003);
+      expect(await readText(path.join(archivePath, "operator-note"))).toBe("retain this directory");
+      for (const backupPath of backupPaths) {
+        if (process.platform !== "win32") {
+          expect((await fs.stat(backupPath)).mode & 0o777).toBe(0o600);
+        }
+      }
+
+      const configBeforeRetry = await readText(sourcePath);
+      await writeJsonFile(`${sourcePath}.bak.manual`, source);
+      const retry = await apply(plan);
+      expect(retry.changedFiles).toEqual([`${sourcePath}.bak.manual`]);
+      expect(await readText(sourcePath)).toBe(configBeforeRetry);
+      expect(await readText(`${sourcePath}.bak.manual`)).not.toContain(plaintext);
+    },
+  );
+
+  it.each(["root", "include", "concurrent include"])(
+    "keeps live files and recovery history intact after a failed backup scrub (%s)",
+    async (scenario) => {
+      const included = scenario !== "root";
+      const { sourcePath, source, backupPaths, plaintext } = await seedBackupHistory(included);
+      const directory = path.dirname(sourcePath);
+      if (included && process.platform !== "win32") {
+        await fs.chmod(directory, 0o755);
+      }
+      const extras = [`${sourcePath}.bak.manual`, `${sourcePath}.pre-update`];
+      for (const [index, file] of extras.entries()) {
+        await writeJsonFile(file, { ...source, gateway: { port: 19005 + index } });
+      }
+      const preserved = [...backupPaths, ...extras];
+      const before = await Promise.all(preserved.map(readText));
+      const concurrent = scenario === "concurrent include";
+      const expected = (await readText(sourcePath)) + (concurrent ? "\n" : "");
+      const rename = fsNode.renameSync;
+      vi.spyOn(fsNode, "renameSync").mockImplementation((from, to) => {
+        if (
+          String(to) === backupPaths[0] &&
+          !fsNode.readFileSync(from, "utf8").includes(plaintext)
+        ) {
+          if (concurrent) {
+            fsNode.writeFileSync(sourcePath, expected);
+          }
+          throw new Error("injected backup scrub failure");
+        }
+        return rename(from, to);
+      });
+
+      await expect(apply(providerPlan())).rejects.toThrow("injected backup scrub failure");
+      expect(await readText(sourcePath)).toBe(expected);
+      expect(await Promise.all(preserved.map(readText))).toEqual(before);
+      if (included && process.platform !== "win32") {
+        expect((await fs.stat(directory)).mode & 0o777).toBe(0o755);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "scrubs the physical backup of an aliased include",
+    async () => {
+      const sourcePath = path.join(fixture.stateDir, "provider-config.json");
+      const aliasPath = path.join(fixture.stateDir, "provider-alias.json");
+      const source = {
+        providers: { openai: createOpenAiProviderConfig("aliased-backup-plaintext") },
+      };
+      await writeJsonFile(sourcePath, source);
+      await writeJsonFile(`${sourcePath}.bak`, { ...source, gateway: { port: 19001 } });
+      await writeJsonFile(`${aliasPath}.bak.manual`, { ...source, gateway: { port: 19002 } });
+      await fs.symlink(sourcePath, aliasPath);
+      await writeConfig({ models: { $include: "provider-alias.json" } });
+
+      await apply(providerPlan());
+
+      expect(await readJsonFile(sourcePath)).toHaveProperty(
+        "providers.openai.apiKey",
+        OPENAI_API_KEY_ENV_REF,
+      );
+      expect(await readText(`${sourcePath}.bak`)).not.toContain("aliased-backup-plaintext");
+      expect(await readText(`${sourcePath}.bak.1`)).not.toContain("aliased-backup-plaintext");
+      expect(await readJsonFile(`${sourcePath}.bak.1`)).toHaveProperty("gateway.port", 19001);
+      expect(await readText(`${aliasPath}.bak.manual`)).not.toContain("aliased-backup-plaintext");
+      expect(await readJsonFile(`${aliasPath}.bak.manual`)).toHaveProperty("gateway.port", 19002);
+      expect((await fs.lstat(aliasPath)).isSymbolicLink()).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each(["outward directory", "inward file"] as const)(
+    "does not scrub external backups through an %s alias",
+    async (direction) => {
+      const inward = direction === "inward file";
+      const sourceDir = inward ? fixture.stateDir : path.join(fixture.rootDir, "external-includes");
+      const sourcePath = path.join(sourceDir, "config.json");
+      const aliasPath = inward
+        ? path.join(fixture.rootDir, "external-provider-alias.json")
+        : path.join(fixture.stateDir, "external-alias");
+      const includePath = inward ? aliasPath : path.join(aliasPath, "config.json");
+      const backupPath = inward ? `${aliasPath}.bak.manual` : `${sourcePath}.bak`;
+      const wrap = (credential: unknown) =>
+        inward ? providerConfig(credential).models : providerConfig(credential);
+      fixture.env.OPENCLAW_INCLUDE_ROOTS = fixture.rootDir;
+      await fs.mkdir(sourceDir, { recursive: true });
+      await writeJsonFile(sourcePath, wrap(OPENAI_API_KEY_ENV_REF));
+      await fs.symlink(inward ? sourcePath : sourceDir, aliasPath);
+      await writeJsonFile(backupPath, wrap("external-backup-plaintext"));
+      await writeConfig(inward ? { models: { $include: includePath } } : { $include: includePath });
+      const before = await readText(backupPath);
+
+      for (const write of [false, true]) {
+        await expect(apply(providerPlan(), write)).rejects.toThrow(
+          "Cannot scrub backups of external config include",
+        );
+      }
+      expect(await readText(backupPath)).toBe(before);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([false, true])(
+    "refuses cleanup through a root-file alias (already migrated: %s)",
+    async (migrated) => {
+      const sourcePath = path.join(fixture.rootDir, "external-config.json");
+      await writeConfig(providerConfig(migrated ? OPENAI_API_KEY_ENV_REF : "root-alias-plaintext"));
+      await fs.rename(fixture.configPath, sourcePath);
+      await fs.symlink(sourcePath, fixture.configPath);
+      const plan = providerPlan();
+      if (migrated) {
+        await expect(apply(plan)).resolves.toMatchObject({ changed: false });
+      }
+      await writeJsonFile(`${sourcePath}.bak`, providerConfig("root-alias-plaintext"));
+      const paths = [sourcePath, `${sourcePath}.bak`];
+      const before = await Promise.all(paths.map(readText));
+      for (const write of [false, true]) {
+        await expect(apply(plan, write)).rejects.toThrow("containment check");
+      }
+      expect(await Promise.all(paths.map(readText))).toEqual(before);
+    },
+  );
+
+  it("refuses backup-only cleanup for externally managed config", async () => {
+    await writeConfig(providerConfig(OPENAI_API_KEY_ENV_REF));
+    const plan = providerPlan();
+    fixture.env.OPENCLAW_CONFIG_READONLY = "1";
+    await expect(apply(plan)).resolves.toMatchObject({ changed: false });
+    const backupPath = `${fixture.configPath}.bak`;
+    await writeJsonFile(backupPath, providerConfig("managed-backup-plaintext"));
+    const before = await readText(backupPath);
+    await expect(apply(plan)).rejects.toThrow("externally managed");
+    expect(await readText(backupPath)).toBe(before);
+  });
+
+  it("does not scrub backups of read-only external full-config includes", async () => {
+    const externalPath = path.join(fixture.rootDir, "external-config.json");
+    const backupPath = `${externalPath}.bak`;
+    fixture.env.OPENCLAW_INCLUDE_ROOTS = fixture.rootDir;
+    await writeJsonFile(externalPath, providerConfig(OPENAI_API_KEY_ENV_REF));
+    await writeJsonFile(backupPath, providerConfig("external-backup-plaintext"));
+    await writeConfig({ $include: externalPath });
+    const before = await readText(backupPath);
+
+    await expect(apply(providerPlan())).rejects.toThrow(
+      "Cannot scrub backups of external config include",
+    );
+    expect(await readText(backupPath)).toBe(before);
+  });
+
+  it("scrubs an explicitly selected Cookie without scrubbing unrelated headers", async () => {
+    const openai = {
+      ...createOpenAiProviderConfig(OPENAI_API_KEY_ENV_REF),
+      headers: { Cookie: "synthetic-cookie-credential", "X-Client": "retain-client" },
+    };
+    await writeConfig({ models: { providers: { openai } } });
+    await writeJsonFile(`${fixture.configPath}.bak`, { models: { providers: { openai } } });
+    await apply(
+      targetPlan(
+        createOpenAiProviderTarget({
+          type: "models.providers.headers",
+          path: "models.providers.openai.headers.Cookie",
+        }),
+      ),
+    );
+    for (const suffix of [".bak", ".bak.1"]) {
+      const raw = await readText(`${fixture.configPath}${suffix}`);
+      expect.soft(raw).not.toContain("synthetic-cookie-credential");
+      expect.soft(raw).toContain("retain-client");
+    }
+  });
+
+  it.each([false, true])(
+    "scrubs shadowed web credentials without migrating backup settings (include: %s)",
+    async (included) => {
+      const plugins = {
+        entries: {
+          brave: { enabled: false, config: { webSearch: { apiKey: OPENAI_API_KEY_ENV_REF } } },
+          xai: { enabled: false, config: { webSearch: { apiKey: OPENAI_API_KEY_ENV_REF } } },
+        },
+      };
+      const tools = {
+        web: {
+          search: {
+            provider: "brave",
+            apiKey: "synthetic-global",
+            brave: { apiKey: "synthetic-nested" },
+            maxResults: 7,
+          },
+          x_search: { apiKey: "synthetic-x", maxResults: 9 },
+        },
+      };
+      const source = path.join(fixture.stateDir, "tools.json");
+      if (included) {
+        await writeJsonFile(source, { web: {} });
+      }
+      await writeConfig({ plugins, ...(included ? { tools: { $include: "tools.json" } } : {}) });
+      const backup = `${included ? source : fixture.configPath}.bak`;
+      await writeJsonFile(backup, included ? tools : { tools, plugins });
+      const live = await readText(fixture.configPath);
+      await apply(
+        targetPlan(
+          selectedKey("plugins.entries.brave.config.webSearch.apiKey"),
+          selectedKey("plugins.entries.xai.config.webSearch.apiKey"),
+        ),
+      );
+      const expected = {
+        web: {
+          search: { provider: "brave", brave: {}, maxResults: 7 },
+          x_search: { maxResults: 9 },
+        },
+      };
+      expect(await readJsonFile(backup)).toEqual(
+        included ? expected : { tools: expected, plugins },
+      );
+      expect(await readText(fixture.configPath)).toBe(live);
+    },
+  );
+
+  it("preserves legacy Codex credentials when Doctor blocks their provider move", async () => {
+    await writeConfig(providerConfig(OPENAI_API_KEY_ENV_REF));
+    const backup = `${fixture.configPath}.bak`;
+    await writeJsonFile(backup, {
+      models: {
+        providers: {
+          codex: {
+            ...createOpenAiProviderConfig("synthetic-native-codex"),
+            nativeCodexRouting: true,
+          },
+        },
+      },
+    });
+    const before = await readText(backup);
+    expect(await apply(providerPlan())).toMatchObject({ changed: false });
+    expect(await readText(backup)).toBe(before);
+  });
+
+  it.each(["9007199254740993", "0x20000000000001"])(
+    "refuses a lossy backup rewrite before mutation (%s)",
+    async (literal) => {
+      const paths = [
+        fixture.configPath,
+        `${fixture.configPath}.bak`,
+        `${fixture.configPath}.bak.4`,
+      ];
+      await fs.copyFile(fixture.configPath, paths[1]!);
+      await fs.writeFile(
+        paths[2]!,
+        `{operatorId:${literal},models:{providers:{openai:{apiKey:'synthetic-unsafe-number'}}}}`,
+      );
+      const before = await Promise.all(paths.map(readText));
+      await expect.soft(apply(providerPlan())).rejects.toThrow(/precision|lossless/);
+      expect(await Promise.all(paths.map(readText))).toEqual(before);
+    },
+  );
+
+  it("preserves backup archives and reports them as not inspected", async () => {
+    const archive = `${fixture.configPath}.bak.tgz`;
+    const bytes = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
+    await fs.writeFile(archive, bytes);
+    const result = await apply(providerPlan());
+    expect(result.warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/\.bak\.tgz.*not inspected|not inspected.*\.bak\.tgz/),
+      ]),
+    );
+    expect(await fs.readFile(archive)).toEqual(bytes);
+  });
+
+  it("rejects unreadable backup contents before changing live config", async () => {
+    const before = await snapshot();
+    await fs.writeFile(`${fixture.configPath}.bak`, "{ malformed: synthetic-private-value");
+    await expect(apply(providerPlan())).rejects.toThrow("Config backup is not valid JSON/JSON5");
+    expect(await snapshot()).toEqual(before);
+    expect(await readText(`${fixture.configPath}.bak`)).toBe(
+      "{ malformed: synthetic-private-value",
+    );
   });
 
   it("migrates default and per-agent SSH material through configure and apply", async () => {
