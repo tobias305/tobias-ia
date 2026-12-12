@@ -14,6 +14,7 @@ import {
   persistSessionTranscriptTurn,
   readSessionTranscriptWatermark,
   SessionTranscriptProjectionUnavailableError,
+  upsertSessionEntryCore,
 } from "../config/sessions/session-accessor.js";
 import { seedUnindexedTranscriptForTest } from "../config/sessions/session-accessor.sqlite-import.test-support.js";
 import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
@@ -332,9 +333,7 @@ describe("Activity recap admission, refresh, and provider recovery", () => {
     const transcript = scope(target);
     const initial = readActivitySummaryBatch({ scope: transcript })!;
     expect(initial.snapshot.totalMessages).toBe(1);
-    expect(initial.page.events).toMatchObject([
-      { event: { message: { role: "user", content: "Request 1" } } },
-    ]);
+    expect(initial.notes).toEqual(["user: Request 1"]);
     const previous = {
       version: 1 as const,
       formatRevision: ACTIVITY_SUMMARY_FORMAT_REVISION,
@@ -351,12 +350,8 @@ describe("Activity recap admission, refresh, and provider recovery", () => {
     await appendWork(target);
 
     const appended = readActivitySummaryBatch({ scope: transcript, previous })!;
-    expect(appended.covered).toBe(1);
     expect(appended.snapshot.totalMessages).toBe(2);
-    expect(appended.page.scannedMessages).toBe(1);
-    expect(appended.page.events).toMatchObject([
-      { event: { message: { role: "assistant", content: "Verified additional work." } } },
-    ]);
+    expect(appended.notes).toEqual(["user: Request 1", "assistant: Verified additional work."]);
     expect(appended.watermark.generation).toBe(initial.watermark.generation);
     expect(appended.watermark.maxSeq).toBeGreaterThan(initial.watermark.maxSeq!);
     expect(appended.omitted).toBe(false);
@@ -523,8 +518,11 @@ describe("Activity recap admission, refresh, and provider recovery", () => {
       await appendMessage(target, "message-3", "message-2", "Outcome 3");
       await refresh();
       expect(JSON.parse(complete.mock.calls[0]![0].prompt)).toMatchObject({
-        previousRecap: recap,
-        messages: ["assistant: Outcome 3"],
+        messages: [
+          "user: Request 0",
+          "assistant: Verified the requested work.",
+          "assistant: Outcome 3",
+        ],
         omittedContent: role !== "toolResult",
       });
       expect(loadSessionEntryReadOnly(scope(target))?.activitySummary).toMatchObject({
@@ -536,7 +534,7 @@ describe("Activity recap admission, refresh, and provider recovery", () => {
   );
 
   it.each([false, true])(
-    "restyles old cached text once while retaining coverage (new work: %s)",
+    "refreshes legacy recaps from recent messages once (new work: %s)",
     async (newWork) => {
       const target = await addSession(1);
       await ensureRecap(target);
@@ -556,8 +554,9 @@ describe("Activity recap admission, refresh, and provider recovery", () => {
         });
         await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(2));
         expect(JSON.parse(complete.mock.calls[1]![0].prompt)).toMatchObject({
-          previousRecap: oldText,
-          messages: newWork ? ["assistant: Verified additional work."] : [],
+          messages: newWork
+            ? ["user: Request 1", "assistant: Verified additional work."]
+            : ["user: Request 1"],
         });
         restyled.resolve({ ...result, text: "Verified the change. Waiting for review." });
         await vi.waitFor(() => expect(view(target)?.state).toBe("current"));
@@ -580,6 +579,52 @@ describe("Activity recap admission, refresh, and provider recovery", () => {
       expect(complete).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("restyles saved legacy prose without exposing tool-only history, even after a failed upgrade", async () => {
+    const target = { agentId: "main", key: "agent:main:recap-upgrade" };
+    const session = scope(target);
+    await upsertSessionEntryCore(session, { sessionId: session.sessionId, updatedAt: 1 });
+    await persistSessionTranscriptTurn(session, {
+      messages: [
+        { eventId: "tool", message: { role: "toolResult", content: "Hidden tool output" } },
+      ],
+      touchSessionEntry: false,
+    });
+    const legacy = {
+      version: 1 as const,
+      text: "The inspection was completed.",
+      updatedAt: 1,
+      sessionId: session.sessionId,
+      lifecycleRevision: loadSessionEntryReadOnly(session)?.lifecycleRevision,
+      ...readSessionTranscriptWatermark(session),
+      leafEntryId: "tool",
+      coveredMessages: 1,
+      totalMessages: 1,
+      omittedContent: false,
+    };
+    await patchSummary(target, legacy);
+    expect(view(target)).toMatchObject({ state: "stale", text: legacy.text });
+    complete.mockRejectedValueOnce(new Error("temporary failure"));
+    const failed = publication(
+      target,
+      (summary) => summary?.state === "unavailable" || summary?.state === "current",
+    );
+    await ensureRecap(target);
+    expect(await failed).toMatchObject({ state: "unavailable", text: legacy.text });
+    expect(loadSessionEntryReadOnly(session)?.activitySummary).toEqual(legacy);
+    await service.dispose();
+    service = createService();
+    const refreshed = publication(target);
+    await ensureRecap(target);
+    expect(await refreshed).toMatchObject({ state: "current", text: result.text });
+    expect(JSON.parse(complete.mock.calls[1]![0].prompt)).toEqual({
+      messages: [],
+      previousRecap: legacy.text,
+      omittedContent: false,
+    });
+    await ensureRecap(target);
+    expect(complete).toHaveBeenCalledTimes(2);
+  });
 
   it("retains the previous recap on restyle failure without rebilling repeated requests", async () => {
     const target = await addSession(1);
