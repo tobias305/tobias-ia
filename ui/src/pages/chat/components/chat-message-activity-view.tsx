@@ -1,4 +1,5 @@
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { JSX } from "@solidjs/web";
 import { createMemo, For, Show } from "solid-js";
 import { unwrapToolCallForDisplay } from "../../../../../src/agents/tool-display-call.js";
@@ -14,6 +15,8 @@ import {
   summarizeToolGroup,
   readPreparedActivity,
   describeToolGroup,
+  type ToolGroupAction,
+  MEMORY_UPDATE_TOOLS,
 } from "../../../lib/chat/tool-call-grouping.ts";
 import { resolveToolCallInput } from "../../../lib/chat/tool-call-input.ts";
 import {
@@ -29,7 +32,11 @@ import {
   ChatActivityHeadline,
   createActivityHeadlinePresentation,
 } from "./chat-activity-headline.solid.tsx";
-import { descendantCards, isExecutedCommandCard } from "./chat-activity-operations.ts";
+import {
+  descendantCards,
+  isExecutedCommandCard,
+  isScriptInput,
+} from "./chat-activity-operations.ts";
 import {
   segmentActivityGroup,
   collectRenderableActivityGroup,
@@ -51,6 +58,12 @@ import type { NativeMessageGroupOptions } from "./chat-message-group-options.ts"
 import { syncToolDisclosureOverflow } from "./chat-tool-card-chrome.tsx";
 import { createToolOperationCopy } from "./chat-tool-operation-copy-loader.ts";
 import { ToolReviewOutcome } from "./chat-tool-outcome-summary.solid.tsx";
+import {
+  isSubagentListInput,
+  readConversationDeliveryReceipt,
+  readKnowledgePublication,
+  readSessionSendAction,
+} from "./chat-tool-row-presentation.ts";
 
 function prepareActivityGroup(
   label: ReturnType<typeof createToolOperationCopy>["label"],
@@ -145,6 +158,7 @@ function prepareActivityGroup(
     opts.subagents?.recordedStopNames,
   );
   const executedCommands = new Set<string>();
+  const actions = new Map<string, ToolGroupAction>();
   const subagentCancellations = new Map<string, boolean>();
   const interruptedCalls = new Set<string>();
   for (const card of cards) {
@@ -153,7 +167,27 @@ function prepareActivityGroup(
       continue;
     }
     const call = unwrapToolCallForDisplay(card);
+    const name = call.name.trim().toLowerCase();
+    const args = asNullableRecord(call.args);
     const key = activityKeys.get(item)!;
+    if (name === "session_status" && args && !normalizeOptionalString(args.model)) {
+      actions.set(key, "chatChecks");
+    } else if (name === "subagents" && isSubagentListInput(args)) {
+      actions.set(key, "subagentLists");
+    } else if (isScriptInput(name, args)) {
+      actions.set(key, "script");
+    } else if (
+      item.status === "completed" &&
+      ((name === "sessions_send" && readSessionSendAction(card, "succeeded") === "sent") ||
+        (name === "conversations_send" && readConversationDeliveryReceipt(card, name) === "sent"))
+    ) {
+      actions.set(key, "messages");
+    } else if (item.status === "completed" && MEMORY_UPDATE_TOOLS.has(name)) {
+      const publication = readKnowledgePublication(card, name);
+      if (!publication.qualifier && !publication.allDuplicates) {
+        actions.set(key, "memory");
+      }
+    }
     const runId = toolContexts.get(card)?.runId;
     if (
       runId &&
@@ -166,10 +200,7 @@ function prepareActivityGroup(
     if (cancellation) {
       subagentCancellations.set(key, cancellation.stopped);
     }
-    if (
-      resolveToolCallInput(call.name, asNullableRecord(call.args)).kind === "command" &&
-      isExecutedCommandCard(card)
-    ) {
+    if (resolveToolCallInput(call.name, args).kind === "command" && isExecutedCommandCard(card)) {
       executedCommands.add(key);
     }
   }
@@ -216,6 +247,7 @@ function prepareActivityGroup(
           .map((item) => activityKeys.get(item)!),
       ),
       activityKeys,
+      actions,
       executedCommands,
       continuingExecutions,
       subagentCancellations,

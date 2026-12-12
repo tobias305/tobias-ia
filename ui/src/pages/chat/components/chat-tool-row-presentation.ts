@@ -1,5 +1,6 @@
 import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import {
   unwrapToolCallForDisplay,
@@ -35,6 +36,103 @@ const MUTATION_VERB_KEYS = {
 
 function byOutcome<T>(outcome: ToolCardOutcome, running: T, succeeded: T, other: T): T {
   return outcome === "running" ? running : outcome === "succeeded" ? succeeded : other;
+}
+
+export function isSubagentListInput(args: Record<string, unknown> | null): boolean {
+  return args !== null && (normalizeOptionalString(args.action) ?? "list") === "list";
+}
+
+export function readKnowledgePublication(card: ToolCard, name: string) {
+  const remember = name === "knowledge_remember";
+  // The dispatcher retains the called tool's structured result even when history omits its text.
+  const details = asNullableRecord(card.details);
+  const structured = asNullableRecord(asNullableRecord(details?.result)?.details) ?? details;
+  const result =
+    structured &&
+    (remember ? "receipt" in structured : "state" in structured || "revision" in structured)
+      ? structured
+      : safeParseJsonRecord(unwrapToolResultTextForDisplay(card.outputText ?? ""));
+  const receipt = remember ? asNullableRecord(result?.receipt) : result;
+  // All duplicates need no publication. An "inserted" item alone does not prove a save.
+  const allDuplicates =
+    remember &&
+    result?.receipt === null &&
+    Array.isArray(result.items) &&
+    result.items.length > 0 &&
+    result.items.every((item: unknown) => asNullableRecord(item)?.status === "duplicate");
+  return {
+    receipt,
+    allDuplicates,
+    qualifier: knowledgePublicationQualifier(receipt),
+  };
+}
+
+function knowledgePublicationQualifier(receipt: Record<string, unknown> | null | undefined) {
+  switch (receipt?.state) {
+    case "published":
+      return undefined;
+    case "accepted":
+      return "operationPendingPublication";
+    case "conflict":
+    case "rejected":
+      return "operationNotApplied";
+    case undefined:
+      // Only a published agent receipt omits state and carries the new revision and full hash.
+      if (
+        typeof receipt?.id === "string" &&
+        /^\S{1,96}$/u.test(receipt.id) &&
+        typeof receipt.revision === "number" &&
+        Number.isSafeInteger(receipt.revision) &&
+        receipt.revision > 0 &&
+        typeof receipt.hash === "string" &&
+        /^[a-f0-9]{64}$/u.test(receipt.hash)
+      ) {
+        return undefined;
+      }
+  }
+  return "operationUnknown";
+}
+
+export function readSessionSendAction(card: ToolCard, outcome: ToolCardOutcome) {
+  const result = {
+    ...asNullableRecord(card.details),
+    ...safeParseJsonRecord(unwrapToolResultTextForDisplay(card.outputText ?? "")),
+  };
+  if (
+    (outcome === "failed" || outcome === "succeeded") &&
+    result.sentBeforeError === true &&
+    (result.status === "timeout" || result.status === "error")
+  ) {
+    return result.status === "timeout" ? "replyTimedOut" : "unconfirmed";
+  }
+  if (outcome !== "succeeded") {
+    return outcome === "running" ? "sending" : "send";
+  }
+  if (result.status === "ok" || result.status === "no_reply" || result.status === "accepted") {
+    return "sent";
+  }
+  if (result.status === "queued") {
+    return "queued";
+  }
+  return result.status === "started" &&
+    asNullableRecord(result.retained)?.acceptance === "not_accepted"
+    ? "deferred"
+    : "unconfirmed";
+}
+
+export function readConversationDeliveryReceipt(
+  card: ToolCard,
+  name: "conversations_send" | "conversations_turn",
+) {
+  const status =
+    asNullableRecord(card.details)?.status ??
+    safeParseJsonRecord(unwrapToolResultTextForDisplay(card.outputText ?? ""))?.status;
+  return status === "sent" ||
+    status === "queued" ||
+    status === "suppressed" ||
+    (name === "conversations_turn" && (status === "replied" || status === "timeout"))
+    ? status
+    : "unknown";
 }
 
 export function resolveToolRowVerb(
@@ -156,31 +254,7 @@ export function toolOperationLabel(
     return t(`chat.toolCards.${byOutcome(outcome, "checkingGoal", "checkedGoal", "checkGoal")}`);
   }
   if (name === "sessions_send") {
-    const result = {
-      ...asNullableRecord(card.details),
-      ...safeParseJsonRecord(unwrapToolResultTextForDisplay(card.outputText ?? "")),
-    };
-    let action = outcome === "running" ? "sending" : "send";
-    if (
-      (outcome === "failed" || outcome === "succeeded") &&
-      result.sentBeforeError === true &&
-      (result.status === "timeout" || result.status === "error")
-    ) {
-      // A generic error can also mean that Gateway admission is still pending.
-      action = result.status === "timeout" ? "replyTimedOut" : "unconfirmed";
-    } else if (outcome === "succeeded") {
-      action = "unconfirmed";
-      if (result.status === "ok" || result.status === "no_reply" || result.status === "accepted") {
-        action = "sent";
-      } else if (result.status === "queued") {
-        action = "queued";
-      } else if (
-        result.status === "started" &&
-        asNullableRecord(result.retained)?.acceptance === "not_accepted"
-      ) {
-        action = "deferred";
-      }
-    }
+    const action = readSessionSendAction(card, outcome);
     const targetName =
       addressed?.name ?? (typeof args?.label === "string" ? args.label.trim() : undefined);
     return t(`chat.toolCards.sessionSend.${action}${targetName ? "Named" : ""}`, {
@@ -226,7 +300,7 @@ export function toolOperationLabel(
       .filter(Boolean)
       .join(" ");
   }
-  if (name === "subagents" && args?.action === "list") {
+  if (name === "subagents" && isSubagentListInput(args)) {
     return t(
       `chat.toolCards.${byOutcome(outcome, "listingSubagents", "listedSubagents", "listSubagents")}`,
     );
