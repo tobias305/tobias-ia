@@ -1727,7 +1727,7 @@ async function prepareCliRunContextWithinReadFence(
       mcpSkillReadContext: preparedSkills.usagePaths
         ? { skillUsagePaths: preparedSkills.usagePaths }
         : { skillsSnapshot: preparedSkills.skillsSnapshot ?? params.skillsSnapshot },
-      ...(turnAudience.memoryAudience ? { memoryAudience: turnAudience.memoryAudience } : {}),
+      ...turnAudience.runFacts,
       preparedBackend: preparedBackendFinal,
       ...((mintProcessGrant && preparedBackend.renderRecoveryOverlay) || nativeSkills.claim
         ? {
