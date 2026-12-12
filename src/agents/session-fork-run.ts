@@ -134,6 +134,12 @@ type SessionForkTurn = {
   model?: { provider: string; model: string };
 };
 
+/** Steering joins a running turn; the turn's requester is its initiating input. */
+export function isSteeredTurnInput(message: object): boolean {
+  const meta = asOptionalRecord(Reflect.get(message, "__openclaw"));
+  return typeof meta?.steerTargetRunId === "string";
+}
+
 /**
  * Facts of the turn a fork reads through: the requester its initiating user message recorded and
  * the model its last provider response ran on. The search stops at that turn's initiating input,
@@ -171,11 +177,10 @@ export async function readSessionForkTurn(
     if (message.role !== "user") {
       continue;
     }
-    const meta = asOptionalRecord(Reflect.get(message, "__openclaw"));
-    // Steering joins a running turn; the turn's requester is its initiating input.
-    if (typeof meta?.steerTargetRunId === "string") {
+    if (isSteeredTurnInput(message)) {
       continue;
     }
+    const meta = asOptionalRecord(Reflect.get(message, "__openclaw"));
     const requester = readSessionForkRequesterFromTurn(meta);
     return { ...(requester ? { requester } : {}), ...(model ? { model } : {}) };
   }

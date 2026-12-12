@@ -28,6 +28,26 @@ import * as sessionForkRun from "./session-fork-run.js";
 import * as sessionMaintenance from "./session-maintenance/run.js";
 import { CHECKPOINT_INSTRUCTION_MARKER } from "./sessions/compaction/checkpoint.js";
 import { checkpointText } from "./sessions/compaction/checkpoint.test-support.js";
+
+const keepWarmInfo = vi.hoisted(() => vi.fn());
+vi.mock("../logging/subsystem.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../logging/subsystem.js")>();
+  return {
+    ...actual,
+    createSubsystemLogger: (subsystem: string) => {
+      const logger = actual.createSubsystemLogger(subsystem);
+      return subsystem === "agents/prompt-cache-keep-warm"
+        ? {
+            ...logger,
+            info: (...args: Parameters<typeof logger.info>) => {
+              keepWarmInfo(...args);
+              logger.info(...args);
+            },
+          }
+        : logger;
+    },
+  };
+});
 import { AuthStorage, ModelRegistry } from "./sessions/index.js";
 import { withSessionState } from "./sessions/session-manager-fixtures.test-support.js";
 import { SessionManager } from "./sessions/session-manager.js";
@@ -226,10 +246,21 @@ describe("keep-warm eligibility", () => {
     promptTokens: number;
     agentHarnessId?: string;
     agentRuntimeOverride?: string;
-    fastMode?: "auto";
+    fastMode?: "auto" | "ultrafast";
     replyTimestamp: number;
+    /**
+     * The last turn called sessions_yield: `handoff` yielded, `declined` found nothing to wait
+     * on, and `running` still has a call unanswered.
+     */
+    tail?: "handoff" | "declined" | "running";
     /** Automation started the last turn: the row's last human interaction is an hour older. */
     automation?: true;
+    /** Input provenance of the last turn's user message. */
+    inputProvenance?: { kind: "internal_system" | "inter_session"; sourceTool?: string };
+    /** Another session's message joined the running turn before it yielded. */
+    steeredPeer?: true;
+    /** Input provenance of the turn before the last, which can start a delegation. */
+    originProvenance?: { kind: "internal_system" | "inter_session"; sourceTool?: string };
     /** Pings an earlier keep-warm series recorded on this idle stretch. */
     pings?: number;
     direct?: true;
@@ -240,10 +271,11 @@ describe("keep-warm eligibility", () => {
       sessionKey: params.sessionKey,
       storePath: params.storePath,
     };
+    const inputAt = params.replyTimestamp - 2_000;
     await upsertSessionEntryCore(scope, {
       sessionId: params.sessionId,
       updatedAt: params.replyTimestamp,
-      lastInteractionAt: params.replyTimestamp - (params.automation ? 3_600_000 : 1_000),
+      lastInteractionAt: params.automation ? params.replyTimestamp - 3_600_000 : inputAt + 1_000,
       modelProvider: "openai",
       model: "gpt-5.6",
       ...(params.agentHarnessId ? { agentHarnessId: params.agentHarnessId } : {}),
@@ -269,6 +301,7 @@ describe("keep-warm eligibility", () => {
         role: "user",
         content: `earlier question ${turn}`,
         timestamp: params.replyTimestamp - 10_000 + turn * 2,
+        ...(turn === 2 && params.originProvenance ? { provenance: params.originProvenance } : {}),
       });
       await manager.appendMessageAsync({
         role: "assistant",
@@ -291,34 +324,394 @@ describe("keep-warm eligibility", () => {
     await manager.appendMessageAsync({
       role: "user",
       content: "hello",
-      timestamp: params.replyTimestamp - 2_000,
+      timestamp: inputAt,
+      ...(params.inputProvenance ? { provenance: params.inputProvenance } : {}),
     });
-    await manager.appendMessageAsync({
-      role: "assistant",
-      content: [{ type: "text", text: "ok" }],
-      api: "openai-responses",
-      provider: "openai",
-      model: "gpt-5.6",
-      usage: {
-        input: 10,
-        output: 2,
-        cacheRead: params.promptTokens - 10,
-        cacheWrite: 0,
-        totalTokens: params.promptTokens + 2,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "stop",
-      timestamp: params.replyTimestamp,
-    });
+    if (params.steeredPeer) {
+      const steered = {
+        role: "user" as const,
+        content: "peer note",
+        timestamp: inputAt + 500,
+        provenance: { kind: "inter_session", sourceTool: "sessions_send" },
+        __openclaw: { steerTargetRunId: "run-human" },
+      };
+      await manager.appendMessageAsync(steered);
+    }
+    const usage = {
+      input: 10,
+      output: 2,
+      cacheRead: params.promptTokens - 10,
+      cacheWrite: 0,
+      totalTokens: params.promptTokens + 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const yieldTurn = async (
+      timestamp: number,
+      answered: readonly string[],
+      yieldStatus: "yielded" | "nothing_pending",
+    ) => {
+      await manager.appendMessageAsync({
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "call-spawn", name: "sessions_spawn", arguments: {} },
+          { type: "toolCall", id: "call-yield", name: "sessions_yield", arguments: {} },
+        ],
+        api: "openai-responses",
+        provider: "openai",
+        model: "gpt-5.6",
+        usage,
+        stopReason: "toolUse",
+        timestamp,
+      });
+      for (const [id, toolName, status] of [
+        ["call-spawn", "sessions_spawn", "accepted"],
+        ["call-yield", "sessions_yield", yieldStatus],
+      ] as const) {
+        if (answered.includes(id)) {
+          await manager.appendMessageAsync({
+            role: "toolResult",
+            toolCallId: id,
+            toolName,
+            content: [{ type: "text", text: JSON.stringify({ status }) }],
+            isError: false,
+            timestamp: timestamp + 1,
+          });
+        }
+      }
+      if (yieldStatus === "yielded" && answered.includes("call-yield")) {
+        // The runtime's record that sessions_yield ended the turn.
+        await manager.appendCustomMessageEntryAsync(
+          "openclaw.sessions_yield",
+          "Turn yielded.",
+          false,
+          { source: "sessions_yield", message: "Turn yielded." },
+        );
+      }
+    };
+    if (params.tail) {
+      await yieldTurn(
+        params.replyTimestamp,
+        params.tail === "running" ? ["call-spawn"] : ["call-spawn", "call-yield"],
+        params.tail === "declined" ? "nothing_pending" : "yielded",
+      );
+    } else {
+      await manager.appendMessageAsync({
+        role: "assistant",
+        content: [{ type: "text", text: "ok" }],
+        api: "openai-responses",
+        provider: "openai",
+        model: "gpt-5.6",
+        usage,
+        stopReason: "stop",
+        timestamp: params.replyTimestamp,
+      });
+    }
     promptCacheKeepWarmState.candidates.set(`main\u0000${params.sessionKey}`, {
       agentId: "main",
       sessionKey: params.sessionKey,
       storePath: params.storePath,
       dueAtMs: params.replyTimestamp + 28 * 60_000,
     });
-    // The reply a series anchors on.
-    return manager.getBranch().at(-1)!.id;
+    // The last message, which a series anchors on.
+    return manager.getBranch().findLast((item) => item.type === "message")!.id;
   }
+
+  it.each([
+    { name: "a person's turn waiting on its children", tail: "handoff", slot: "ping" },
+    {
+      name: "a large person's turn waiting on its children",
+      tail: "handoff",
+      promptTokens: 160_000,
+      slot: "ping",
+    },
+    { name: "a turn with a tool call still running", tail: "running", slot: "none" },
+    { name: "a turn whose yield found nothing to wait on", tail: "declined", slot: "none" },
+    { name: "an automation turn waiting on its children", tail: "handoff", automation: true },
+    // A person used the chat a moment before the job ran, inside the interaction tolerance.
+    {
+      name: "a scheduled job's turn waiting on its children",
+      tail: "handoff",
+      inputProvenance: { kind: "internal_system", sourceTool: "cron_execution" },
+    },
+    {
+      name: "a person's turn another session steered into",
+      tail: "handoff",
+      steeredPeer: true,
+      slot: "ping",
+    },
+    {
+      name: "another session's turn waiting on its children",
+      tail: "handoff",
+      inputProvenance: { kind: "inter_session", sourceTool: "sessions_send" },
+    },
+    {
+      name: "a child's completion that waits on the rest of a person's delegation",
+      tail: "handoff",
+      inputProvenance: { kind: "inter_session", sourceTool: "subagent_announce" },
+      slot: "ping",
+    },
+    {
+      name: "a child's completion that waits on the rest of a scheduled job's delegation",
+      tail: "handoff",
+      inputProvenance: { kind: "inter_session", sourceTool: "subagent_announce" },
+      originProvenance: { kind: "internal_system", sourceTool: "cron_execution" },
+    },
+  ] as const)("gives $name its slot", async (row) => {
+    await withSessionState("keep-warm-handoff", async ({ scope, state: fixtureState }) => {
+      const recovered = promptCacheKeepWarmState.recovered;
+      promptCacheKeepWarmState.recovered = true;
+      promptCacheKeepWarmState.candidates.clear();
+      promptCacheKeepWarmState.providerBackoffUntil.clear();
+      const replyTs = 1_700_000_000_000;
+      try {
+        const anchorEntryId = await seedKeepWarmCandidate({
+          storePath: scope.storePath,
+          sessionKey: "agent:main:dashboard:orchestrator",
+          sessionId: "orchestrator-sid",
+          promptTokens: ("promptTokens" in row ? row.promptTokens : undefined) ?? 100_000,
+          replyTimestamp: replyTs,
+          pings: 2,
+          tail: row.tail,
+          ...("automation" in row ? { automation: true as const } : {}),
+          ...("inputProvenance" in row ? { inputProvenance: row.inputProvenance } : {}),
+          ...("steeredPeer" in row ? { steeredPeer: true as const } : {}),
+          ...("originProvenance" in row ? { originProvenance: row.originProvenance } : {}),
+        });
+        vi.spyOn(runtimeConfig, "getRuntimeConfig").mockReturnValue({
+          agents: { defaults: { model: { primary: "openai/gpt-5.6" } } },
+        });
+        vi.spyOn(hostMemory, "isMemoryPressureHigh").mockReturnValue(false);
+        vi.spyOn(Date, "now").mockReturnValue(replyTs + 28 * 60_000 + 1_000);
+        const modelResolver = await import("./embedded-agent-runner/model.js");
+        vi.spyOn(modelResolver, "resolveModelAsync").mockResolvedValue(resolvedTestModel(400_000));
+        vi.spyOn(sessionForkRun, "prepareSessionFork").mockResolvedValue({
+          workspaceDir: fixtureState.workspaceDir,
+        });
+        const forkSpy = vi
+          .spyOn(sessionForkRun, "runSessionFork")
+          .mockImplementation(async (_params, settle) =>
+            settle({
+              ok: true,
+              result: {
+                meta: {
+                  durationMs: 1,
+                  agentMeta: {
+                    sessionId: "fork",
+                    provider: "openai",
+                    model: "gpt-5.6",
+                    usage: { input: 10, cacheRead: 99_990, cacheWrite: 0, output: 0 },
+                  },
+                },
+              },
+            }),
+          );
+
+        await runPromptCacheKeepWarm(new AbortController().signal);
+        const sent = forkSpy.mock.calls.map(([params]) => ({
+          slot: params.cachePrewarm ? "ping" : "summary",
+          through: params.source.entryId,
+        }));
+        // The prewarm reads through the children's handoff, every call answered.
+        expect(sent).toEqual(
+          "slot" in row && row.slot === "ping" ? [{ slot: "ping", through: anchorEntryId }] : [],
+        );
+      } finally {
+        promptCacheKeepWarmState.candidates.clear();
+        promptCacheKeepWarmState.providerBackoffUntil.clear();
+        promptCacheKeepWarmState.recovered = recovered;
+        vi.restoreAllMocks();
+      }
+    });
+  });
+
+  it.each([
+    ["declaring every tier", undefined],
+    // The request wrapper refuses Ultrafast here instead of substituting Fast.
+    ["restricted to default and priority", ["default", "priority"]],
+  ] as const)(
+    "skips an ultrafast session on a model %s before sending, so the provider's other sessions still get pings",
+    async (_label, supportedServiceTiers) => {
+      // Skip logs are remembered per session across runs, so each row uses its own sessions.
+      const row = supportedServiceTiers ? "restricted" : "all-tiers";
+      await withSessionState("keep-warm-ultrafast", async ({ scope, state: fixtureState }) => {
+        const recovered = promptCacheKeepWarmState.recovered;
+        promptCacheKeepWarmState.recovered = true;
+        promptCacheKeepWarmState.candidates.clear();
+        promptCacheKeepWarmState.providerBackoffUntil.clear();
+        const replyTs = 1_700_000_000_000;
+        keepWarmInfo.mockClear();
+        const skipReasons = () =>
+          keepWarmInfo.mock.calls
+            .filter(([message]) => message === "Prompt cache keep-warm skipped")
+            .map(([, meta]) => (meta as { reason: string }).reason);
+        try {
+          for (const [name, fastMode] of [
+            ["ultrafast", "ultrafast"],
+            ["standard", undefined],
+          ] as const) {
+            await seedKeepWarmCandidate({
+              storePath: scope.storePath,
+              sessionKey: `agent:main:dashboard:${name}`,
+              sessionId: `${name}-${row}-sid`,
+              promptTokens: 100_000,
+              replyTimestamp: replyTs,
+              ...(fastMode ? { fastMode } : {}),
+            });
+          }
+          vi.spyOn(runtimeConfig, "getRuntimeConfig").mockReturnValue({
+            agents: { defaults: { model: { primary: "openai/gpt-5.6" } } },
+          });
+          vi.spyOn(hostMemory, "isMemoryPressureHigh").mockReturnValue(false);
+          vi.spyOn(Date, "now").mockReturnValue(replyTs + 28 * 60_000 + 1_000);
+          const modelResolver = await import("./embedded-agent-runner/model.js");
+          const resolved = resolvedTestModel(400_000);
+          vi.spyOn(modelResolver, "resolveModelAsync").mockResolvedValue(
+            supportedServiceTiers
+              ? {
+                  ...resolved,
+                  model: {
+                    ...resolved.model,
+                    compat: {
+                      ...resolved.model.compat,
+                      supportedServiceTiers: [...supportedServiceTiers],
+                    },
+                  },
+                }
+              : resolved,
+          );
+          vi.spyOn(sessionForkRun, "prepareSessionFork").mockResolvedValue({
+            workspaceDir: fixtureState.workspaceDir,
+          });
+          // The provider's answer to a prewarm on the ultrafast tier.
+          const forkSpy = vi
+            .spyOn(sessionForkRun, "runSessionFork")
+            .mockImplementation(async (params, settle) =>
+              settle(
+                params.source.sessionKey.endsWith("ultrafast")
+                  ? { ok: false, error: new Error("400 unsupported_value"), cancelled: false }
+                  : {
+                      ok: true,
+                      result: {
+                        meta: {
+                          durationMs: 1,
+                          agentMeta: {
+                            sessionId: "fork",
+                            provider: "openai",
+                            model: "gpt-5.6",
+                            usage: { input: 10, cacheRead: 99_990, cacheWrite: 0, output: 0 },
+                          },
+                        },
+                      },
+                    },
+              ),
+            );
+
+          await runPromptCacheKeepWarm(new AbortController().signal);
+          expect(forkSpy.mock.calls.map(([params]) => params.source.sessionKey)).toEqual([
+            "agent:main:dashboard:standard",
+          ]);
+          expect(promptCacheKeepWarmState.providerBackoffUntil.size).toBe(0);
+          expect(skipReasons()).toEqual(["prewarm unsupported on the ultrafast tier"]);
+
+          // The same session skipped again logs nothing new; a replacement session under the
+          // same key logs its own skip.
+          promptCacheKeepWarmState.candidates.set("main\u0000agent:main:dashboard:ultrafast", {
+            agentId: "main",
+            sessionKey: "agent:main:dashboard:ultrafast",
+            storePath: scope.storePath,
+            dueAtMs: replyTs + 28 * 60_000,
+          });
+          await runPromptCacheKeepWarm(new AbortController().signal);
+          expect(skipReasons()).toHaveLength(1);
+          await seedKeepWarmCandidate({
+            storePath: scope.storePath,
+            sessionKey: "agent:main:dashboard:ultrafast",
+            sessionId: `ultrafast-${row}-sid-2`,
+            promptTokens: 100_000,
+            replyTimestamp: replyTs,
+            fastMode: "ultrafast",
+          });
+          await runPromptCacheKeepWarm(new AbortController().signal);
+          expect(skipReasons()).toEqual([
+            "prewarm unsupported on the ultrafast tier",
+            "prewarm unsupported on the ultrafast tier",
+          ]);
+        } finally {
+          promptCacheKeepWarmState.candidates.clear();
+          promptCacheKeepWarmState.providerBackoffUntil.clear();
+          promptCacheKeepWarmState.recovered = recovered;
+          vi.restoreAllMocks();
+        }
+      });
+    },
+  );
+
+  it("still pings an ultrafast session whose route sends no service tier", async () => {
+    await withSessionState(
+      "keep-warm-ultrafast-untiered",
+      async ({ scope, state: fixtureState }) => {
+        const recovered = promptCacheKeepWarmState.recovered;
+        promptCacheKeepWarmState.recovered = true;
+        promptCacheKeepWarmState.candidates.clear();
+        promptCacheKeepWarmState.providerBackoffUntil.clear();
+        const replyTs = 1_700_000_000_000;
+        try {
+          await seedKeepWarmCandidate({
+            storePath: scope.storePath,
+            sessionKey: "agent:main:dashboard:untiered",
+            sessionId: "untiered-sid",
+            promptTokens: 100_000,
+            replyTimestamp: replyTs,
+            fastMode: "ultrafast",
+          });
+          vi.spyOn(runtimeConfig, "getRuntimeConfig").mockReturnValue({
+            agents: { defaults: { model: { primary: "openai/gpt-5.6" } } },
+          });
+          vi.spyOn(hostMemory, "isMemoryPressureHigh").mockReturnValue(false);
+          vi.spyOn(Date, "now").mockReturnValue(replyTs + 28 * 60_000 + 1_000);
+          const modelResolver = await import("./embedded-agent-runner/model.js");
+          const untiered = resolvedTestModel(400_000);
+          // A Responses-compatible route that carries no OpenAI service tier, as on Anthropic,
+          // where ultrafast maps to the provider's ordinary fast mode.
+          vi.spyOn(modelResolver, "resolveModelAsync").mockResolvedValue({
+            ...untiered,
+            model: { ...untiered.model, provider: "example-proxy" },
+          });
+          vi.spyOn(sessionForkRun, "prepareSessionFork").mockResolvedValue({
+            workspaceDir: fixtureState.workspaceDir,
+          });
+          const forkSpy = vi
+            .spyOn(sessionForkRun, "runSessionFork")
+            .mockImplementation(async (_params, settle) =>
+              settle({
+                ok: true,
+                result: {
+                  meta: {
+                    durationMs: 1,
+                    agentMeta: {
+                      sessionId: "fork",
+                      provider: "openai",
+                      model: "gpt-5.6",
+                      usage: { input: 10, cacheRead: 99_990, cacheWrite: 0, output: 0 },
+                    },
+                  },
+                },
+              }),
+            );
+
+          await runPromptCacheKeepWarm(new AbortController().signal);
+          expect(forkSpy.mock.calls.map(([params]) => params.source.sessionKey)).toEqual([
+            "agent:main:dashboard:untiered",
+          ]);
+        } finally {
+          promptCacheKeepWarmState.candidates.clear();
+          promptCacheKeepWarmState.providerBackoffUntil.clear();
+          promptCacheKeepWarmState.recovered = recovered;
+          vi.restoreAllMocks();
+        }
+      },
+    );
+  });
 
   it("skips non-embedded runtimes, auto fast mode, and sessions near the compaction threshold", async () => {
     await withSessionState("keep-warm-elig", async ({ scope, state: fixtureState }) => {
