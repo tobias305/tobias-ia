@@ -108,26 +108,40 @@ export function prepareCommandTranscriptReply(rawCommandText: string, replyText:
   return redactCommandTranscriptText(normalizeCommandTranscriptText(rawCommandText), replyText);
 }
 
-type CommandExchangeParams = Pick<
+type CommandExchangeOwnerParams = Pick<
   Parameters<typeof appendAssistantMessageToSessionTranscript>[0],
   | "agentId"
   | "sessionKey"
-  | "expectedSessionId"
-  | "expectedLifecycleRevision"
-  | "expectedWriterRunId"
   | "storePath"
   | "config"
-  | "assertCurrent"
-  | "beforeMessageWrite"
   | "contextFreeCommand"
-> & {
-  commandText: string;
-  replyText: string;
-  commandId: string;
-  replyId: string;
-  /** The command already committed its input as a user turn; record only the reply. */
-  commandInputCommitted?: boolean;
-};
+  | "expectedWriterRunId"
+  | "eventId"
+>;
+
+type CommandExchangeParams = CommandExchangeOwnerParams &
+  Pick<
+    Parameters<typeof appendAssistantMessageToSessionTranscript>[0],
+    "expectedSessionId" | "expectedLifecycleRevision" | "assertCurrent" | "beforeMessageWrite"
+  > & {
+    commandText: string;
+    replyText: string;
+    commandId: string;
+    replyId: string;
+    /** The command already committed its input as a user turn; record only the reply. */
+    commandInputCommitted?: boolean;
+    content?: Parameters<typeof appendAssistantMessageToSessionTranscript>[0]["content"];
+    displayContent?: Array<Record<string, unknown>>;
+    ttsSupplement?: { textSha256: string };
+    stopReason?: "stop" | "aborted";
+    /** Commits the acknowledged input; the acknowledgement is skipped when nothing commits. */
+    persistDeferredInput?: () => Promise<unknown>;
+    onDeferredSettled?: () => void;
+    commandReplyOnly?: boolean;
+    onMessageCommitted?: Parameters<
+      typeof appendAssistantMessageToSessionTranscript
+    >[0]["onMessageCommitted"];
+  };
 
 /** A local effect committed; this records its outcome, not delivery of the reply. */
 export function recordCommittedCommandExchange(params: CommandExchangeParams) {
@@ -143,7 +157,7 @@ const MAX_DEFERRED_COMMAND_EXCHANGE_WAITS = 8;
  * until no turn is executing. Rows coordinated with a writer run or kept out of context
  * cannot move the fence.
  */
-function resolveExchangeTarget(params: CommandExchangeParams): SessionTarget | undefined {
+function resolveExchangeTarget(params: CommandExchangeOwnerParams): SessionTarget | undefined {
   const sessionKey = params.sessionKey.trim();
   try {
     // Same physical owner the recorder writes to; a logical key can span several stores.
@@ -162,7 +176,7 @@ function resolveExchangeTarget(params: CommandExchangeParams): SessionTarget | u
 }
 
 function shouldDeferUntilActiveTurnSettles(
-  params: CommandExchangeParams,
+  params: CommandExchangeOwnerParams,
   target: SessionTarget | undefined,
 ): boolean {
   if (params.contextFreeCommand === true || params.expectedWriterRunId) {
@@ -191,19 +205,46 @@ async function recordDeliveredCommandExchangeNow(params: CommandExchangeParams) 
   }
 }
 
+/**
+ * The acknowledgement belongs to the command input it answers. Acknowledge only after that
+ * input commits: an ack without its input would leave the transcript out of order.
+ */
+async function commitAcknowledgedCommandInput(params: CommandExchangeParams): Promise<boolean> {
+  if (!params.persistDeferredInput) {
+    return true;
+  }
+  try {
+    return Boolean(await params.persistDeferredInput());
+  } catch {
+    return false;
+  }
+}
+
 async function recordAfterActiveTurnSettles(
   params: CommandExchangeParams,
   target: SessionTarget | undefined,
 ) {
-  for (let attempt = 0; attempt < MAX_DEFERRED_COMMAND_EXCHANGE_WAITS; attempt += 1) {
-    // Only the receiving physical session's turn gates this write.
-    await waitForSessionRunIdle(params.sessionKey, undefined, target ? { target } : undefined);
-    if (!shouldDeferUntilActiveTurnSettles(params, target)) {
-      return await recordDeliveredCommandExchangeNow(params);
+  try {
+    for (let attempt = 0; attempt < MAX_DEFERRED_COMMAND_EXCHANGE_WAITS; attempt += 1) {
+      // Only the receiving physical session's turn gates this write.
+      await waitForSessionRunIdle(params.sessionKey, undefined, target ? { target } : undefined);
+      if (!shouldDeferUntilActiveTurnSettles(params, target)) {
+        if (!(await commitAcknowledgedCommandInput(params))) {
+          logVerbose("Command transcript recording skipped: acknowledged input did not persist");
+          return { ok: false as const, reason: "acknowledged input did not persist" };
+        }
+        return await recordDeliveredCommandExchangeNow(params);
+      }
     }
+    logVerbose("Command transcript recording skipped: session stayed busy after delivery");
+    return { ok: false as const, reason: "session stayed busy" };
+  } finally {
+    params.onDeferredSettled?.();
   }
-  logVerbose("Command transcript recording skipped: session stayed busy after delivery");
-  return { ok: false as const, reason: "session stayed busy" };
+}
+
+export function shouldDeferDeliveredCommandExchange(params: CommandExchangeOwnerParams): boolean {
+  return shouldDeferUntilActiveTurnSettles(params, resolveExchangeTarget(params));
 }
 
 /**
@@ -219,7 +260,15 @@ export async function recordDeliveredCommandExchange(params: CommandExchangePara
     });
     return { ok: false as const, reason: "deferred until the active turn settles" };
   }
-  return await recordDeliveredCommandExchangeNow(params);
+  try {
+    if (!(await commitAcknowledgedCommandInput(params))) {
+      logVerbose("Command transcript recording skipped: acknowledged input did not persist");
+      return { ok: false as const, reason: "acknowledged input did not persist" };
+    }
+    return await recordDeliveredCommandExchangeNow(params);
+  } finally {
+    params.onDeferredSettled?.();
+  }
 }
 
 async function recordCommandExchange(params: CommandExchangeParams) {
@@ -231,7 +280,9 @@ async function recordCommandExchange(params: CommandExchangeParams) {
     ...params,
     text: redactCommandTranscriptText(commandText, params.replyText),
     ...(params.commandInputCommitted
-      ? {}
+      ? params.commandReplyOnly
+        ? { commandReplyOnly: true }
+        : {}
       : {
           command: {
             text: redactCommandTranscriptText(
