@@ -56,6 +56,30 @@ afterEach(async () => {
 });
 
 describeSpawnTransports("POSIX child lifecycle", (transport) => {
+  it.skipIf(process.platform !== "linux").each(["argv", "stdin"])(
+    "keeps %s pending when the CLI is missing with OOM adjustment",
+    async (input) => {
+      const onInputSubmitted = vi.fn();
+      const run = await createProcessSupervisor()
+        .spawn({
+          mode: "child",
+          argv: [path.join(tempDirs.make("missing-cli-"), "missing")],
+          env: { OPENCLAW_CHILD_OOM_SCORE_ADJ: "1" },
+          input: input === "stdin" ? "prompt" : "",
+          resolveArgs: () => (input === "argv" ? ["prompt"] : []),
+          onInputSubmitted,
+        })
+        .then(
+          (child) => child.wait(),
+          (error: unknown) => error,
+        );
+      expect({ run, submitted: onInputSubmitted.mock.calls.length }).toMatchObject({
+        run: { code: "ENOENT" },
+        submitted: 0,
+      });
+    },
+  );
+
   it.each(transport === "native" ? ["direct"] : ["direct", "service-managed"])(
     "preserves caller-selected argv0 through the %s path",
     async (mode) => {

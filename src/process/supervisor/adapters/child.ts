@@ -14,12 +14,14 @@ import {
 import { createDeferredCore } from "../../../shared/deferred.js";
 import { joinProcessCompletionAndOutput, onDecodedOutput } from "../../decoded-output.js";
 import { signalProcessTree } from "../../kill-tree.js";
+import { raiseChildOomScore } from "../../linux-oom-score-spawn.js";
 import { prepareOomScoreAdjustedSpawn } from "../../linux-oom-score.js";
 import { pipeProcessOutput } from "../../pipe-output.js";
 import { scheduleAdoptedChildZombieReapAfterExit } from "../../scoped-child-reaper.js";
+import { BrokerChild } from "../../spawn-broker/child.js";
 import { SpawnBrokerError } from "../../spawn-broker/protocol.js";
 import { prepareSecretInputStdio, type SpawnStdioEntry } from "../../spawn-secret-input.js";
-import { spawnAndWait } from "../../spawn-utils.js";
+import { spawnAndWait, spawnProcess } from "../../spawn-utils.js";
 import {
   buildWindowsCmdExeCommandLine,
   isWindowsBatchCommand,
@@ -36,7 +38,7 @@ import type {
   SpawnProcessAdapter,
   SpawnSecretInput,
 } from "../types.js";
-import { createManagedChildStdin } from "./child-stdin.js";
+import { createManagedChildStdin, submitChildInput } from "./child-stdin.js";
 import { toStringEnv } from "./env.js";
 import { createProcessAdapterEvents } from "./process-events.js";
 
@@ -119,6 +121,7 @@ type ChildAdapterInput = ProcessAdapterConstruction & {
   windowsVerbatimArguments?: boolean;
   input?: string;
   prepareInput?: () => void | Promise<void>;
+  onInputSubmitted?: () => void;
   prepareTargetSpawn?: () => void | Promise<void>;
   stdinMode?: ChildStdinMode;
   secretInput?: SpawnSecretInput;
@@ -171,9 +174,14 @@ export async function createChildAdapter(
         windowsVerbatimArguments: params.windowsVerbatimArguments,
       });
   const argv0 = invocation.command === params.argv[0] ? params.argv0 : undefined;
-  const preparedSpawn = params.exactEnv
+  const onArgvSubmitted = params.input ? undefined : params.onInputSubmitted;
+  const adjusted = params.exactEnv
     ? { command: invocation.command, args: invocation.args, argv0, env: baseEnv, wrapped: false }
     : prepareOomScoreAdjustedSpawn(invocation.command, invocation.args, { env: baseEnv, argv0 });
+  const nativeTarget = params.onInputSubmitted && adjusted.wrapped;
+  const preparedSpawn = nativeTarget
+    ? { ...invocation, argv0, env: adjusted.env, wrapped: false }
+    : adjusted;
 
   const stdinMode = params.stdinMode ?? (params.input !== undefined ? "pipe-closed" : "inherit");
 
@@ -197,6 +205,8 @@ export async function createChildAdapter(
       stdinMode: stdinMode === "overlapped" ? "pipe-open" : stdinMode,
       input: params.input,
       prepareInput: params.prepareInput,
+      onPendingArgv: params.onPendingArgv,
+      onInputSubmitted: params.onInputSubmitted,
       secretInput: params.secretInput,
       oomScoreWrapperSelected: preparedSpawn.wrapped,
       abortSignal: params.abortSignal,
@@ -244,6 +254,17 @@ export async function createChildAdapter(
     }
   };
   let windowsJob: ManagedWindowsJob | undefined;
+  let brokerChild: BrokerChild | undefined;
+  const mayHaveStarted = () => (windowsJob ?? brokerChild)?.notStarted === false;
+  if (onArgvSubmitted) {
+    params.onPendingArgv?.(mayHaveStarted);
+  }
+  const launchFailed = (error: unknown): never => {
+    if (mayHaveStarted()) {
+      onArgvSubmitted?.();
+    }
+    throw error;
+  };
   let windowsCleanup: Promise<WindowsJobExtinction> | undefined;
   const launchGate = createDeferredCore();
   let windowsFallback: WindowsJobExtinction = { status: "uncertain", reason: "job-unavailable" };
@@ -296,7 +317,19 @@ export async function createChildAdapter(
               return owned.child;
             },
           }
-        : {}),
+        : onArgvSubmitted || nativeTarget
+          ? {
+              spawnImpl: (...args) => {
+                const child = spawnProcess(...args);
+                if (child instanceof BrokerChild) {
+                  brokerChild = child;
+                } else if (nativeTarget) {
+                  raiseChildOomScore(child.pid);
+                }
+                return child;
+              },
+            }
+          : {}),
       assertCurrent: () => {
         assertCurrent();
         params.beforeSpawn?.();
@@ -317,7 +350,7 @@ export async function createChildAdapter(
     }
   } catch (error) {
     if (!(error instanceof WindowsJobSetupError)) {
-      throw error;
+      return launchFailed(error);
     }
     // No command has been admitted. Retire the launcher before the ordinary spawn.
     await windowsJob?.certify();
@@ -712,8 +745,9 @@ export async function createChildAdapter(
   const ready = (async () => {
     try {
       if (windowsJob) {
-        await windowsJob.ready;
+        await windowsJob.ready.catch(launchFailed);
       }
+      onArgvSubmitted?.();
       // Construction may outlive admission; publish cleanup before any private input.
       assertCurrent();
       if (params.ownedWorker !== undefined && (!child.connected || !child.channel)) {
@@ -724,7 +758,11 @@ export async function createChildAdapter(
           await params.prepareInput();
           assertCurrent();
         }
-        childStdin?.write(params.input);
+        if (params.input && params.onInputSubmitted) {
+          submitChildInput(stdin, childStdin, params.input, params.onInputSubmitted);
+        } else {
+          childStdin?.write(params.input);
+        }
         stdin?.end();
       } else if (stdinMode === "pipe-closed") {
         stdin?.end();
