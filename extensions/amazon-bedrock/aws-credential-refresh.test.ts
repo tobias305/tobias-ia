@@ -1,14 +1,22 @@
+import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import type { RequestListener } from "node:http";
+import { createServer as createHttp2Server } from "node:http2";
 import path from "node:path";
 import { BedrockClient } from "@aws-sdk/client-bedrock";
-import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
+import { BedrockRuntimeClient, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
 import { defaultProvider } from "@aws-sdk/credential-provider-node";
 import { useAutoCleanupTempDirTracker, withServer } from "openclaw/plugin-sdk/test-env";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  bedrockCredentialDefaultProvider,
+  resolveBedrockCredentialsWithRetry,
+} from "./aws-credential-refresh.js";
+import { createBedrockStreamClient } from "./bedrock-client.js";
 import { bedrockModel, streamEvents, stopEvent, userContext } from "./bedrock.test-support.js";
 import { loadBedrockControlPlaneSdk } from "./control-plane.js";
-import { createBedrockEmbeddingProvider } from "./embedding-provider.js";
+import { createBedrockEmbeddingProvider, hasAwsCredentials } from "./embedding-provider.js";
+import { bedrockMemoryEmbeddingProviderAdapter } from "./memory-embedding-adapter.js";
 import { streamSimpleBedrock } from "./stream.runtime.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -242,4 +250,235 @@ describe("Bedrock credential resolution cancellation", () => {
       expect(onPayload).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
     },
   );
+});
+
+it("retries a transient IMDSv2 token rejection before failing credential resolution", async () => {
+  const { credentialsFile, configFile } = await awsFiles("bedrock-credential-retry-");
+  useAwsFiles(credentialsFile, configFile);
+  vi.stubEnv("AWS_REGION", "us-east-1");
+  let tokenRequests = 0;
+  const server: RequestListener = (req, res) => {
+    if (req.url === "/latest/api/token") {
+      tokenRequests += 1;
+      if (tokenRequests === 1) {
+        // A dropped IMDSv2 token exchange: the SDK falls back to v1, which this
+        // fixture refuses, so the first whole-chain attempt fails.
+        res.destroy();
+        return;
+      }
+      res.end("synthetic-token");
+      return;
+    }
+    if (req.headers["x-aws-ec2-metadata-token"] !== "synthetic-token") {
+      res.statusCode = 401;
+      res.end("token required");
+      return;
+    }
+    if (req.url === "/latest/meta-data/iam/security-credentials/") {
+      res.end("synthetic-role");
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        Code: "Success",
+        AccessKeyId: "TEST_RETRY",
+        SecretAccessKey: "synthetic-secret",
+        Token: "synthetic-session",
+        Expiration: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    );
+  };
+  await withAwsServer(server, "AWS_EC2_METADATA_SERVICE_ENDPOINT", async () => {
+    const credentials = await bedrockCredentialDefaultProvider({})();
+    expect(credentials.accessKeyId).toBe("TEST_RETRY");
+    expect(tokenRequests).toBeGreaterThanOrEqual(2);
+  });
+});
+
+it("routes the embedding credential probe through token-request recovery", async () => {
+  const { credentialsFile, configFile } = await awsFiles("bedrock-credential-probe-");
+  useAwsFiles(credentialsFile, configFile);
+  vi.stubEnv("AWS_REGION", "us-east-1");
+  let tokenRequests = 0;
+  const server: RequestListener = (req, res) => {
+    if (req.url === "/latest/api/token") {
+      tokenRequests += 1;
+      if (tokenRequests === 1) {
+        res.destroy();
+        return;
+      }
+      res.end("synthetic-token");
+      return;
+    }
+    if (req.headers["x-aws-ec2-metadata-token"] !== "synthetic-token") {
+      res.statusCode = 401;
+      res.end("token required");
+      return;
+    }
+    if (req.url === "/latest/meta-data/iam/security-credentials/") {
+      res.end("synthetic-role");
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        Code: "Success",
+        AccessKeyId: "TEST_PROBE_RETRY",
+        SecretAccessKey: "synthetic-secret",
+        Token: "synthetic-session",
+        Expiration: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    );
+  };
+  await withAwsServer(server, "AWS_EC2_METADATA_SERVICE_ENDPOINT", async () => {
+    await expect(hasAwsCredentials()).resolves.toBe(true);
+    expect(tokenRequests).toBeGreaterThanOrEqual(2);
+  });
+});
+
+it.each([
+  "profile role requires MFA",
+  "The SSO session associated with this profile has expired. Run aws sso login to renew.",
+])("does not retry a permanent credential failure: %s", async (message) => {
+  const provider = vi.fn(async () => {
+    throw Object.assign(new Error(message), { name: "CredentialsProviderError" });
+  });
+  await expect(
+    resolveBedrockCredentialsWithRetry(
+      provider as unknown as Parameters<typeof resolveBedrockCredentialsWithRetry>[0],
+      [],
+      [0, 0],
+    ),
+  ).rejects.toThrow(message.slice(0, 20));
+  expect(provider).toHaveBeenCalledTimes(1);
+});
+
+function withDroppedTokenImds(run: (state: { tokenRequests: number }) => Promise<void>) {
+  const state = { tokenRequests: 0 };
+  const imds: RequestListener = (req, res) => {
+    if (req.url === "/latest/api/token") {
+      state.tokenRequests += 1;
+      if (state.tokenRequests === 1) {
+        res.destroy();
+        return;
+      }
+      res.end("synthetic-token");
+      return;
+    }
+    if (req.headers["x-aws-ec2-metadata-token"] !== "synthetic-token") {
+      res.statusCode = 401;
+      res.end("token required");
+      return;
+    }
+    if (req.url === "/latest/meta-data/iam/security-credentials/") {
+      res.end("synthetic-role");
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        Code: "Success",
+        AccessKeyId: "TEST_SIGNED",
+        SecretAccessKey: "synthetic-secret",
+        Token: "synthetic-session",
+        Expiration: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    );
+  };
+  return withAwsServer(imds, "AWS_EC2_METADATA_SERVICE_ENDPOINT", async () => {
+    await run(state);
+  });
+}
+
+type SignedRequest = { url: string; authorization?: string; amzDate?: string };
+
+async function withHttp2Bedrock(run: (url: string, signed: SignedRequest[]) => Promise<void>) {
+  const signed: SignedRequest[] = [];
+  const server = createHttp2Server();
+  server.on("stream", (stream, headers) => {
+    stream.setEncoding("utf8");
+    let body = "";
+    stream.on("data", (chunk) => {
+      body += chunk;
+    });
+    stream.on("end", () => {
+      const requestPath = String(headers[":path"] ?? "");
+      signed.push({
+        url: requestPath,
+        authorization: headers.authorization as string | undefined,
+        amzDate: headers["x-amz-date"] as string | undefined,
+      });
+      const payload = requestPath.includes("/converse")
+        ? {
+            output: { message: { role: "assistant", content: [{ text: "ok" }] } },
+            stopReason: "end_turn",
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            metrics: { latencyMs: 1 },
+          }
+        : { embedding: [0.1, 0.2, 0.3] };
+      stream.respond({ ":status": 200, "content-type": "application/json" });
+      stream.end(JSON.stringify(payload));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    await run(url, signed);
+  } finally {
+    server.close();
+  }
+}
+
+it("recovers a dropped IMDSv2 token and signs a cold chat request", async () => {
+  const { credentialsFile, configFile } = await awsFiles("bedrock-credential-chat-");
+  useAwsFiles(credentialsFile, configFile);
+  vi.stubEnv("AWS_REGION", "us-east-1");
+  await withDroppedTokenImds(async (state) => {
+    await withHttp2Bedrock(async (url, signed) => {
+      const client = await createBedrockStreamClient(
+        {
+          id: "amazon.nova-lite-v1:0",
+          provider: "amazon-bedrock",
+          api: "bedrock-converse-stream",
+          baseUrl: url,
+        } as unknown as Parameters<typeof createBedrockStreamClient>[0],
+        {},
+      );
+      const response = await client.send(
+        new ConverseCommand({
+          modelId: "amazon.nova-lite-v1:0",
+          messages: [{ role: "user", content: [{ text: "hi" }] }],
+        }),
+      );
+      expect(response.stopReason).toBe("end_turn");
+      expect(state.tokenRequests).toBeGreaterThanOrEqual(2);
+      expect(signed).toHaveLength(1);
+      expect(signed[0]?.authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+      expect(signed[0]?.amzDate).toBeTruthy();
+    });
+  });
+});
+
+it("sets up memory embeddings and signs a cold embedding request after a dropped token", async () => {
+  const { credentialsFile, configFile } = await awsFiles("bedrock-credential-embedding-");
+  useAwsFiles(credentialsFile, configFile);
+  vi.stubEnv("AWS_REGION", "us-east-1");
+  await withDroppedTokenImds(async (state) => {
+    await withHttp2Bedrock(async (url, signed) => {
+      const created = await bedrockMemoryEmbeddingProviderAdapter.create({
+        config: {},
+        agentDir: "/tmp/bedrock-proof-agent",
+        model: "amazon.titan-embed-text-v1",
+        remote: { baseUrl: url },
+      } as never);
+      const vector = await created.provider.embed("hello");
+      expect(vector).toHaveLength(3);
+      expect(vector[0]).toBeGreaterThan(0);
+      expect(state.tokenRequests).toBeGreaterThanOrEqual(2);
+      expect(signed.some((request) => request.url.includes("/invoke"))).toBe(true);
+      for (const request of signed) {
+        expect(request.authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+        expect(request.amzDate).toBeTruthy();
+      }
+    });
+  });
 });
