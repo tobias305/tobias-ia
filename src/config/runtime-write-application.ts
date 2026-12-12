@@ -30,6 +30,12 @@ export type RuntimeConfigWriteApplicationClaim = {
   // Re-enter only the originating request root so channel drain excludes the RPC awaiting
   // this receipt; unrelated watcher reloads retain their independent transaction root.
   runTransaction?: <T>(run: () => Promise<T>) => Promise<T>;
+  withWaitingRoot?: <T>(run: () => T) => T;
+};
+
+export type RuntimeConfigWriteContinuation = {
+  run: <T>(run: () => Promise<T>) => Promise<T>;
+  runSync: <T>(run: () => T) => T;
 };
 
 type RuntimeConfigWriteApplication = {
@@ -43,7 +49,7 @@ const runtimeConfigWriteApplications = new WeakMap<object, RuntimeConfigWriteApp
 
 /** Creates a single-owner receipt for one persisted config write. */
 export function createRuntimeConfigWriteApplication(
-  runTransaction?: <T>(run: () => Promise<T>) => Promise<T>,
+  continuation?: RuntimeConfigWriteContinuation | null,
   activation?: Pick<RuntimeConfigWriteApplicationClaim, "prepare" | "requireImmediateApplication">,
 ): RuntimeConfigWriteApplication {
   let claimed = false;
@@ -71,9 +77,12 @@ export function createRuntimeConfigWriteApplication(
           settled = true;
           // Reply settlement releases the RPC root; retained watcher intent must reacquire admission.
           delete claim.runTransaction;
+          delete claim.withWaitingRoot;
           result.resolve(status);
         },
-        ...(runTransaction ? { runTransaction } : {}),
+        ...(continuation
+          ? { runTransaction: continuation.run, withWaitingRoot: continuation.runSync }
+          : {}),
         ...activation,
         ...(isCarriedBy ? { isCarriedBy } : {}),
       };
