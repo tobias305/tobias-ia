@@ -1,10 +1,16 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-import { withExecRequestTurn } from "../infra/exec-request-context.js";
+import {
+  captureExecRequestOwners,
+  readExecRequestOwners,
+  withExecRequestOwners,
+  withExecRequestTurn,
+} from "../infra/exec-request-context.js";
 import { getSpawnBroker } from "../process/spawn-broker/context.js";
 import { createProcessSupervisor } from "../process/supervisor/supervisor.js";
 import { isPidAlive } from "../shared/pid-alive.js";
@@ -12,12 +18,14 @@ import { withEnvAsync } from "../test-utils/env.js";
 import { observeMainThreadFs } from "../test-utils/main-thread-fs-spies.test-support.js";
 import { createWorkerPlacementTools } from "../worker/worker-placement-tools.js";
 import { createTestOperatorAuthority } from "./admitted-run-context.test-support.js";
+import { adoptExecSurvivors } from "./bash-process-adopted.js";
 import {
   captureExecRequestCancellation,
   registerOneShotExecScopeCleanup,
   stopSessionExecProcesses,
 } from "./bash-process-control.js";
 import { getSession, listRunningSessions } from "./bash-process-registry.js";
+import { createProcessSessionFixture } from "./bash-process-registry.test-helpers.js";
 import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
 import { createExecTool } from "./bash-tools.exec-run.js";
 import { createProcessTool } from "./bash-tools.process.js";
@@ -83,10 +91,7 @@ function observeIdentityFailure() {
     failed,
     async fail(pid: number) {
       if (process.platform === "linux") {
-        const capture =
-          reads.mock.results[reads.mock.calls.findIndex(([file]) => file === `/proc/${pid}/stat`)];
-        expect(capture?.type).toBe("return");
-        await expect(capture?.value).resolves.toEqual(expect.any(String));
+        await expect(readFile(`/proc/${pid}/stat`, "utf8")).resolves.toEqual(expect.any(String));
       }
       unavailablePid = pid;
     },
@@ -152,6 +157,8 @@ function hostExec(cwd: string, scopeKey: string, allowBackground = false) {
     mode: "full",
     ask: "off",
     allowBackground,
+    runId: scopeKey,
+    sessionId: scopeKey,
     notifyOnExit: false,
     scopeKey,
     cwd,
@@ -163,7 +170,7 @@ function runningIn(scopeKey: string) {
 }
 
 it.skipIf(process.platform === "win32")(
-  "adopts what 20 completed commands leave running, past the cap, and leaves no relay or anchor",
+  "tracks 20 completed commands past the service cap and retains their owners until cleanup",
   async () => {
     const cwd = tempDirs.make("exec-group-cleanup-");
     const scopeKey = "agent:main:exec-group-cleanup";
@@ -215,8 +222,7 @@ child.once("spawn", () => {
         const hosts = new Set([process.pid, getSpawnBroker()?.pid]);
         helpers.push(...group.filter((pid) => !hosts.has(pid)));
       }
-      // OpenClaw's own relay and anchor processes always exit.
-      expect(await waitFor(() => helpers.every((pid) => !isPidAlive(pid)))).toBe(true);
+      expect(helpers.every((pid) => isPidAlive(pid))).toBe(true);
       expect(adopted.filter((pid) => !isPidAlive(pid))).toEqual([]);
       // Adopted survivors are ordinary background sessions of this session.
       expect(
@@ -242,6 +248,7 @@ child.once("spawn", () => {
       // Gateway stop ends what is left.
       await supervisor.shutdown();
       expect(await waitFor(() => adopted.every((pid) => !isPidAlive(pid)))).toBe(true);
+      expect(await waitFor(() => helpers.every((pid) => !isPidAlive(pid)))).toBe(true);
     });
   },
   120_000,
@@ -667,67 +674,109 @@ it.skipIf(process.platform !== "linux")(
         command: `setsid sh -c '${sleeper.replaceAll("'", "'\\''")} & echo PID=$! > child.pid; wait' >/dev/null 2>&1 < /dev/null & while [ ! -s child.pid ]; do sleep 0.1; done; cat child.pid`,
       });
       const childPid = firstPid(aggregated(result.details));
-      expect(runningIn(scopeKey).map((session) => session.pid)).toContain(childPid);
+      const tracked = runningIn(scopeKey).map((session) => session.pid);
+      expect(tracked).toContain(childPid);
+      const kill = vi.spyOn(process, "kill");
       await stopSessionExecProcesses([scopeKey], () => {});
       expect(await waitFor(() => !isPidAlive(childPid))).toBe(true);
-      expect(runningIn(scopeKey)).toEqual([]);
+      expect(await waitFor(() => runningIn(scopeKey).length === 0)).toBe(true);
+      expect(
+        kill.mock.calls.filter(
+          ([pid, signal]) => tracked.includes(pid) && signal !== 0 && signal !== undefined,
+        ),
+      ).toEqual([]);
     });
   },
 );
 
-it.skipIf(process.platform === "win32").each(["signal-denied", "identity-unavailable"])(
-  "keeps an adopted process tracked and reports uncertainty when its stop is not confirmed (%s)",
+it
+  .skipIf(process.platform === "win32")
+  .each(["signal-denied", "identity-unavailable", "retained-owner-unavailable"])(
+  "keeps an adopted process tracked when explicit single-process kill is unconfirmed (%s)",
   async (failure) => {
     const cwd = tempDirs.make("exec-unconfirmed-");
     const scopeKey = "agent:main:exec-unconfirmed";
-    await withEnvAsync(testEnv(cwd, "exec-unconfirmed-test"), async () => {
-      const exec = hostExec(cwd, scopeKey);
-      using identity = observeIdentityFailure();
-      const result = await exec.execute("survivor", {
-        command: `${sleeper} >/dev/null 2>&1 & echo PID=$!`,
-      });
-      const pid = firstPid(aggregated(result.details));
-      const session = runningIn(scopeKey).find((candidate) => candidate.pid === pid)!;
-      expect(session).toBeDefined();
-      const processTool = createProcessTool({ scopeKey });
-      if (failure === "identity-unavailable") {
-        await identity.fail(pid);
-        // Let the actual periodic reaper inspect the unavailable identity before Stop.
-        await vi.waitFor(() => expect(identity.failed).toHaveBeenCalled(), { timeout: 6_000 });
-        await setImmediate();
-        expect(
-          (await processTool.execute("observe", { action: "poll", sessionId: session.id })).details,
-        ).toMatchObject({ status: "running" });
-      }
-      const realKill = process.kill.bind(process);
-      // Signals to this process are denied, as for a process that changed user.
-      const denied = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
-        if (failure === "signal-denied" && target === pid && signal !== 0 && signal !== undefined) {
-          throw Object.assign(new Error("denied"), { code: "EPERM" });
+    await withExecRequestTurn({ identity: { runId: scopeKey, sessionId: scopeKey } }, async () => {
+      await withEnvAsync(testEnv(cwd, "exec-unconfirmed-test"), async () => {
+        const exec = hostExec(cwd, scopeKey);
+        using identity = observeIdentityFailure();
+        let pid: number;
+        if (failure === "retained-owner-unavailable") {
+          const result = await exec.execute("survivor", {
+            command: `${sleeper} >/dev/null 2>&1 & echo PID=$!`,
+          });
+          pid = firstPid(aggregated(result.details));
+        } else {
+          const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+            stdio: "ignore",
+          });
+          pid = firstPid(`PID=${child.pid}`);
+          const parent = withExecRequestOwners(
+            createProcessSessionFixture({ id: "released", cwd }),
+            captureExecRequestOwners({ runId: scopeKey, sessionId: scopeKey }),
+          );
+          parent.scopeKey = scopeKey;
+          adoptExecSurvivors(parent, [{ pid }]);
         }
-        return realKill(target, signal);
-      });
-      await expect(stopSessionExecProcesses([scopeKey], () => {})).rejects.toThrow(
-        /cleanup is still draining/,
-      );
-      expect(isPidAlive(pid)).toBe(true);
-      expect(session.exited).toBe(false);
-      expect(session.cleanupUncertain).toBe(true);
-      expect(
-        (await processTool.execute("confirm", { action: "poll", sessionId: session.id })).details,
-      ).toMatchObject({ status: "running" });
-      expect(session.aggregated).toContain(`could not confirm that pid ${pid} stopped`);
-      expect(runningIn(scopeKey).map((candidate) => candidate.pid)).toContain(pid);
-      if (failure === "identity-unavailable") {
+        const session = runningIn(scopeKey).find((candidate) => candidate.pid === pid)!;
+        expect(session).toBeDefined();
+        expect(readExecRequestOwners(session)?.length).toBe(1);
+        const processTool = createProcessTool({ scopeKey });
+        const ownerStop = session.requestCleanup
+          ? vi.spyOn(session.requestCleanup, "stopTarget").mockResolvedValue({
+              status: "uncertain",
+              reason: "synthetic original-owner observation unavailable",
+            })
+          : undefined;
+        if (failure === "identity-unavailable") {
+          await identity.fail(pid);
+          // Let the actual periodic reaper inspect the unavailable identity before Stop.
+          await vi.waitFor(() => expect(identity.failed).toHaveBeenCalled(), { timeout: 6_000 });
+          await setImmediate();
+          expect(
+            (await processTool.execute("observe", { action: "poll", sessionId: session.id }))
+              .details,
+          ).toMatchObject({ status: "running" });
+        }
+        const realKill = process.kill.bind(process);
+        // Signals to this process are denied, as for a process that changed user.
+        const denied = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (
+            failure === "signal-denied" &&
+            target === pid &&
+            signal !== 0 &&
+            signal !== undefined
+          ) {
+            throw Object.assign(new Error("denied"), { code: "EPERM" });
+          }
+          return realKill(target, signal);
+        });
+        await processTool.execute("kill", { action: "kill", sessionId: session.id });
+        await expect(session.adopted!.stop()).resolves.toMatchObject({ status: "uncertain" });
+        expect(isPidAlive(pid)).toBe(true);
+        expect(session.exited).toBe(false);
+        expect(session.cleanupUncertain).toBe(true);
         expect(
-          denied.mock.calls.filter(([target, signal]) => target === pid && signal !== 0),
-        ).toEqual([]);
-      }
-      // Once inspection and signals work again, retry stops it and settles the record.
-      identity.recover();
-      denied.mockRestore();
-      await stopSessionExecProcesses([scopeKey], () => {});
-      expect(await waitFor(() => !isPidAlive(pid) && session.exited)).toBe(true);
+          (await processTool.execute("confirm", { action: "poll", sessionId: session.id })).details,
+        ).toMatchObject({ status: "running" });
+        expect(session.aggregated).toContain(`could not confirm that pid ${pid} stopped`);
+        expect(runningIn(scopeKey).map((candidate) => candidate.pid)).toContain(pid);
+        if (failure === "identity-unavailable") {
+          expect(
+            denied.mock.calls.filter(([target, signal]) => target === pid && signal !== 0),
+          ).toEqual([]);
+        }
+        // Once inspection and signals work again, retry stops it and settles the record.
+        identity.recover();
+        denied.mockRestore();
+        ownerStop?.mockRestore();
+        await processTool.execute("retry", { action: "kill", sessionId: session.id });
+        await expect(session.adopted!.stop()).resolves.toEqual({ status: "stopped" });
+        expect(await waitFor(() => !isPidAlive(pid) && session.exited)).toBe(true);
+        const stop = captureExecRequestCancellation({ runId: scopeKey });
+        stop.cancel();
+        await expect(stop.settle()).resolves.toBeUndefined();
+      });
     });
   },
   30_000,
@@ -863,9 +912,9 @@ it.skipIf(process.platform === "win32")(
   30_000,
 );
 
-it.skipIf(process.platform === "win32")(
-  "access loss stops only the named person's adopted survivor",
-  async () => {
+it.skipIf(process.platform === "win32").each(["request Stop", "access loss"])(
+  "%s stops only the selected adopted survivor",
+  async (cause) => {
     const cwd = tempDirs.make("exec-access-loss-survivor-");
     const scopeKey = "agent:main:access-loss-survivor";
     await withEnvAsync(testEnv(cwd, "access-loss-survivor"), async () => {
@@ -898,12 +947,14 @@ it.skipIf(process.platform === "win32")(
       };
       const selected = await launch("selected");
       const unrelated = await launch("unrelated");
-      expect(captureExecRequestCancellation({ runId: "selected" }).cancel()).toBe(false);
-      const stopped = captureExecRequestCancellation(
-        {},
-        (identity) => identity.initiatingPersonalOperator?.profileId === "selected",
-        { includeIndependentServices: true },
-      );
+      const stopped =
+        cause === "request Stop"
+          ? captureExecRequestCancellation({ runId: "selected" })
+          : captureExecRequestCancellation(
+              {},
+              (identity) => identity.initiatingPersonalOperator?.profileId === "selected",
+              { includeIndependentServices: true },
+            );
       expect(stopped.cancel()).toBe(true);
       await stopped.settle();
       expect(await waitFor(() => !isPidAlive(selected))).toBe(true);
@@ -911,4 +962,127 @@ it.skipIf(process.platform === "win32")(
     });
   },
   120_000,
+);
+
+it
+  .skipIf(process.platform === "win32")
+  .each(["tracked-pair", "adopted-after-grace", "fork-during-grace", "parent-retired"] as const)(
+  "request Stop uses one retained owner for %s",
+  async (mode) => {
+    const cwd = tempDirs.make("exec-retained-group-");
+    const scopeKey = "agent:main:retained-group";
+    const fixture = path.join(cwd, "survivor.cjs");
+    const pidsFile = path.join(cwd, "pids.json");
+    const termsFile = path.join(cwd, "terms");
+    await fs.writeFile(
+      fixture,
+      `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const pids = ${JSON.stringify(pidsFile)};
+const terms = ${JSON.stringify(termsFile)};
+const mode = ${JSON.stringify(mode)};
+const term = () => fs.appendFileSync(terms, process.pid + "\\n");
+if (process.argv[2] === "child") {
+  process.on("SIGTERM", term);
+  fs.writeFileSync(pids, JSON.stringify({ parent: Number(process.argv[3]), child: process.pid }));
+  process.send("ready");
+  process.disconnect();
+} else {
+  const spawnChild = () => {
+    const child = spawn(process.execPath, [__filename, "child", String(process.pid)], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    child.unref();
+    return child;
+  };
+  process.on("SIGTERM", () => {
+    term();
+    if (mode === "tracked-pair") {
+      process.exit(0);
+    } else if (mode !== "adopted-after-grace") {
+      spawnChild().once("message", () => process.exit(0));
+    }
+  });
+  if (mode === "tracked-pair" || mode === "adopted-after-grace") {
+    spawnChild();
+  } else {
+    fs.writeFileSync(pids, JSON.stringify({ parent: process.pid }));
+  }
+}
+setInterval(() => {}, 1000);
+`,
+    );
+    await withEnvAsync(testEnv(cwd, "retained-group"), async () => {
+      const result = await withExecRequestTurn(
+        { identity: { runId: "retained", sessionId: "physical", sessionKey: scopeKey } },
+        () =>
+          createExecTool({
+            host: "gateway",
+            mode: "full",
+            ask: "off",
+            notifyOnExit: false,
+            scopeKey,
+            cwd,
+            runId: "retained",
+            sessionId: "physical",
+          }).execute("retained", {
+            command: `${node} ${quote(fixture)} >/dev/null 2>&1 & while [ ! -s ${quote(pidsFile)} ]; do sleep 0.05; done; cat ${quote(pidsFile)}`,
+          }),
+      );
+      expect(result.details).toMatchObject({ status: "completed", exitCode: 0 });
+      const initial = JSON.parse(aggregated(result.details)) as { parent: number; child?: number };
+      started.push(initial.parent, ...(initial.child ? [initial.child] : []));
+      expect(
+        runningIn(scopeKey)
+          .map((session) => session.pid)
+          .toSorted(byNumber),
+      ).toEqual(Object.values(initial).toSorted(byNumber));
+      if (mode === "parent-retired") {
+        const parent = runningIn(scopeKey).find((session) => session.pid === initial.parent)!;
+        await createProcessTool({ scopeKey }).execute("kill-parent", {
+          action: "kill",
+          sessionId: parent.id,
+        });
+        await expect(parent.adopted!.stop()).resolves.toEqual({ status: "stopped" });
+        await vi.waitFor(async () => {
+          const descendant = JSON.parse(await fs.readFile(pidsFile, "utf8")) as { child?: number };
+          expect(descendant.child).toBeGreaterThan(1);
+          expect(isPidAlive(descendant.child!)).toBe(true);
+        });
+        expect(runningIn(scopeKey)).toEqual([]);
+      }
+      const kill = vi.spyOn(process, "kill");
+      const cancellation = captureExecRequestCancellation({ runId: "retained" });
+      expect(cancellation.cancel()).toBe(true);
+      await cancellation.settle();
+      const final = JSON.parse(await fs.readFile(pidsFile, "utf8")) as {
+        parent: number;
+        child: number;
+      };
+      started.push(final.child);
+      expect(final.child).toBeGreaterThan(1);
+      expect(await waitFor(() => !isPidAlive(final.parent) && !isPidAlive(final.child))).toBe(true);
+      const terms = (await fs.readFile(termsFile, "utf8"))
+        .trim()
+        .split("\n")
+        .map(Number)
+        .toSorted(byNumber);
+      expect(terms.filter((pid) => pid === final.parent)).toEqual([final.parent]);
+      const childTerms = terms.filter((pid) => pid === final.child);
+      if (mode === "fork-during-grace") {
+        expect(childTerms.length).toBeLessThanOrEqual(1);
+      } else if (mode === "adopted-after-grace" && process.platform === "linux") {
+        expect(childTerms).toEqual([]);
+      } else {
+        expect(childTerms).toEqual([final.child]);
+      }
+      expect(terms.filter((pid) => pid !== final.parent && pid !== final.child)).toEqual([]);
+      expect(
+        kill.mock.calls.filter(
+          ([pid, signal]) =>
+            Object.values(final).includes(pid) && signal !== 0 && signal !== undefined,
+        ),
+      ).toEqual([]);
+    });
+  },
+  60_000,
 );

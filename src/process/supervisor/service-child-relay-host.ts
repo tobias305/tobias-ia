@@ -16,6 +16,7 @@ import {
 } from "../spawn-broker/relay-integration.js";
 import { createProcessAdapterEvents } from "./adapters/process-events.js";
 import { getInheritedProcessLineageFds } from "./inherited-process-lineage.js";
+import type { StopOutcome } from "./process-target-stop.js";
 import {
   createCleanupExpiryError,
   createServiceChildCleanupDeadline,
@@ -42,7 +43,7 @@ import {
   retainServiceChildNativeCustody,
   stopServiceChildOwner,
 } from "./service-child-relay-retirement.js";
-import type { AwaitedStdoutConsumer, ProcessAdapterStartup } from "./types.js";
+import type { AwaitedStdoutConsumer, ProcessAdapterStartup, ReleasedProcess } from "./types.js";
 
 type CommandTreeSignal = "SIGTERM" | "SIGKILL";
 type CommandCleanup = NonNullable<SpawnResult["cleanup"]>;
@@ -149,6 +150,50 @@ export async function createServiceChildRelayAdapter(
   }
 
   let state: "starting" | "active" | "closing" | "closed" | "identity-lost" = "starting";
+  let retainedOwner = false;
+  let stopAttempt =
+    preparation.releaseOnRootExit && params.retainOwnerOnRootExit
+      ? createDeferredCore<StopOutcome>()
+      : undefined;
+  let stopUncertain = false;
+  let targetStops:
+    | Map<
+        number,
+        {
+          target: ReleasedProcess;
+          completion: ReturnType<typeof createDeferredCore<StopOutcome>>;
+          uncertain: boolean;
+        }
+      >
+    | undefined;
+  const settleStop = (outcome: StopOutcome) => {
+    if (stopAttempt && stopUncertain && outcome.status === "stopped") {
+      stopAttempt = createDeferredCore<StopOutcome>();
+    }
+    stopUncertain = outcome.status === "uncertain";
+    stopAttempt?.resolve(outcome);
+    for (const { completion } of targetStops?.values() ?? []) {
+      completion.resolve(outcome);
+    }
+  };
+  const survivors = stopAttempt ? createDeferredCore<ReleasedProcess[] | undefined>() : undefined;
+  if (survivors) {
+    void cleanup.promise.then(
+      () => {
+        settleStop(
+          handOff.receipt
+            ? { status: "uncertain", reason: "Command ownership was released" }
+            : { status: "stopped" },
+        );
+        survivors.resolve(undefined);
+      },
+      (error: unknown) => {
+        settleStop({ status: "uncertain", reason: String(error) });
+        survivors.reject(error);
+      },
+    );
+    void survivors.promise.catch(() => {});
+  }
   let commandPid: number | undefined;
   let anchorPid: number | undefined = useLinuxSubreaper ? child.pid : undefined;
   let outboundSequence = 0;
@@ -341,6 +386,7 @@ export async function createServiceChildRelayAdapter(
       }
     },
     canRetire: () =>
+      !retainedOwner &&
       (!useLinuxSubreaper || closingReceipt === "linux-subreaper") &&
       (!custody || custody.confirmed) &&
       state === "closing" &&
@@ -505,11 +551,23 @@ export async function createServiceChildRelayAdapter(
       return;
     }
     inboundSequence = message.sequence;
-    if (
-      message.type === "prepared" &&
-      state === "starting" &&
-      (params.initiateSpawn || params.prepareTargetSpawn)
-    ) {
+    if (message.type === "prepared" && state === "starting" && start.type === "prepare") {
+      if (start.retainOwnerOnRootExit && (!message.retainOwnerOnRootExit || !message.targetStop)) {
+        cleanupDeadline.begin();
+        startup.reject(
+          new Error(
+            "The command did not start. Update OpenClaw if needed, then restart it where the command runs and try again. Learn more at https://docs.openclaw.ai/install/updating",
+          ),
+        );
+        void sendControlMessage({ type: "cancel", signal: "SIGKILL" }).catch(recordControlError);
+        return;
+      }
+      if (!params.initiateSpawn && !params.prepareTargetSpawn) {
+        void sendControlMessage({ type: "launch" }).catch((error: unknown) =>
+          loseIdentity(String(error)),
+        );
+        return;
+      }
       grantServiceChildLaunch({
         params,
         isStarting: () => state === "starting" && !(commandOptions && requestedSignal),
@@ -532,6 +590,10 @@ export async function createServiceChildRelayAdapter(
       anchorPid = useLinuxSubreaper && !retainNativeCustody ? child.pid : message.anchorPid;
       state = "active";
       startup.resolve();
+    } else if (message.type === "target-stop-result") {
+      targetStops?.get(message.requestSequence)?.completion.resolve(message.outcome);
+    } else if (message.type === "stop-result") {
+      settleStop(message.outcome);
     } else if (message.type === "root-result") {
       stdin?.destroy?.();
       if (!resultError && !rootResult) {
@@ -560,7 +622,14 @@ export async function createServiceChildRelayAdapter(
     } else if (message.type === "output-end") {
       (message.stream === "stdout" ? stdoutRelay : stderrRelay).end();
       settleWait();
+    } else if (message.type === "survivors" && start.retainOwnerOnRootExit && state === "active") {
+      retainedOwner = true;
+      survivors!.resolve(message.survivors);
     } else if (message.type === "released" && preparation.releaseOnRootExit && state === "active") {
+      if (start.retainOwnerOnRootExit && !handOff.requested) {
+        loseIdentity("retained process owner released without a hand-off request");
+        return;
+      }
       if (message.forced) {
         deliveredSignal = "SIGKILL";
       }
@@ -626,7 +695,7 @@ export async function createServiceChildRelayAdapter(
         // Dispatch forced cleanup through the retained anchor before revoking its authority.
         kill("SIGKILL");
         loseIdentity("control pipe pending line exceeded cap");
-        stopServiceChildOwner(child, useLinuxSubreaper);
+        stopServiceChildOwner(child, useLinuxSubreaper || retainedOwner);
       },
     );
     const finishControl = cleanup.bindAuthorityClose(finishPosixAuthority, (reason) => {
@@ -756,9 +825,15 @@ export async function createServiceChildRelayAdapter(
     // Remember force requests until closure events permit anchor reaping and relay retirement.
     if (
       !active ||
-      (commandOptions && (requestedSignal === normalized || requestedSignal === "SIGKILL"))
+      (commandOptions &&
+        !stopUncertain &&
+        (requestedSignal === normalized || requestedSignal === "SIGKILL"))
     ) {
       return;
+    }
+    if (stopAttempt && stopUncertain) {
+      stopAttempt = createDeferredCore<StopOutcome>();
+      stopUncertain = false;
     }
     requestedSignal = normalized;
     if (commandOptions) {
@@ -824,8 +899,66 @@ export async function createServiceChildRelayAdapter(
     },
     ...(useLinuxSubreaper ? { treeOwnership: "linux-subreaper" as const } : {}),
     waitForExtinction: () => cleanup.promise.then(() => handOff.receipt),
+    ...(start.retainOwnerOnRootExit
+      ? {
+          waitForSurvivors: () => survivors!.promise,
+          waitForStop: () => stopAttempt!.promise,
+          stopTarget: (target: ReleasedProcess) => {
+            if (requestedSignal) {
+              return stopAttempt!.promise;
+            }
+            if (
+              !retainedOwner ||
+              state !== "active" ||
+              handOff.requested ||
+              target.startTime === undefined
+            ) {
+              return Promise.resolve<StopOutcome>({
+                status: "uncertain",
+                reason: "Original process owner or identity unavailable",
+              });
+            }
+            targetStops ??= new Map();
+            for (const [sequence, pending] of targetStops) {
+              if (
+                pending.target.pid === target.pid &&
+                pending.target.startTime === target.startTime
+              ) {
+                if (!pending.uncertain) {
+                  return pending.completion.promise;
+                }
+                targetStops.delete(sequence);
+                break;
+              }
+            }
+            const completion = createDeferredCore<StopOutcome>();
+            const requestSequence = outboundSequence + 1;
+            const pending = { target, completion, uncertain: false };
+            targetStops.set(requestSequence, pending);
+            void completion.promise.then((outcome) => {
+              pending.uncertain = outcome.status === "uncertain";
+            });
+            void sendControlMessage({ type: "target-stop", target }).catch((error: unknown) => {
+              recordAuthorityError(error, "target cancellation failed");
+              completion.resolve({ status: "uncertain", reason: String(error) });
+            });
+            return completion.promise;
+          },
+        }
+      : {}),
     ...(preparation.releaseOnRootExit && {
-      release: () => handOff.request(state === "active", cleanup.outcome),
+      release: () => {
+        if (!targetStops?.size) {
+          return handOff.request(state === "active" && !requestedSignal, cleanup.outcome);
+        }
+        return Promise.all(
+          [...targetStops.values()].map(({ completion }) => completion.promise),
+        ).then((outcomes) =>
+          outcomes.some((outcome) => outcome.status === "uncertain")
+            ? undefined
+            : handOff.request(state === "active" && !requestedSignal, cleanup.outcome),
+        );
+      },
     }),
     confirmExtinction: () =>
       state === "closed" ||
