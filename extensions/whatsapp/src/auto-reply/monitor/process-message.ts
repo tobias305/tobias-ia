@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AckReactionHandle } from "openclaw/plugin-sdk/channel-feedback";
 import {
   type buildChannelInboundEventContext,
@@ -34,6 +35,8 @@ import { hasWhatsAppAudioBody, transcribeWhatsAppAudioMessage } from "./audio-pr
 import {
   groupHistoryScope,
   isWhatsAppGroupHistorySenderVisible,
+  registerGroupHistoryCheckpoint,
+  reserveGroupHistoryCheckpoints,
   resolveVisibleWhatsAppGroupHistory,
   resolveVisibleWhatsAppReplyContext,
   snapshotGroupHistory,
@@ -105,6 +108,8 @@ export async function processMessage(params: {
   replyLogger: ReturnType<typeof getChildLogger>;
   backgroundTasks: Set<Promise<unknown>>;
   groupHistory?: ReturnType<typeof snapshotGroupHistory> | null;
+  restoredGroupHistory?: GroupHistoryEntry[];
+  onRestoredHistoryAdmitted?: () => void;
   groupHistoryLimit?: number;
   ackAlreadySent?: boolean;
   ackReaction?: AckReactionHandle | null;
@@ -203,6 +208,24 @@ export async function processMessage(params: {
     envelope: envelopeOptions,
     fromMe: msgForAgent.platform.fromMe,
   });
+  const historyLimit = params.groupHistoryLimit ?? 0;
+  using restoredCheckpoint =
+    conversationKind === "group" &&
+    params.groupHistory !== null &&
+    params.restoredGroupHistory === undefined &&
+    params.msg.admittedGroupHistoryCheckpoints?.length
+      ? reserveGroupHistoryCheckpoints(
+          params.groupHistories,
+          params.groupHistoryKey,
+          account.authDir,
+          params.msg.admittedGroupHistoryCheckpoints,
+          admission.ingress.admission === "dispatch",
+        )
+      : undefined;
+  const restoredGroupHistory =
+    conversationKind === "group" && params.groupHistory !== null
+      ? (params.restoredGroupHistory ?? restoredCheckpoint?.entries)
+      : undefined;
   using snapshot =
     conversationKind === "group" && params.groupHistory === undefined
       ? snapshotGroupHistory(
@@ -212,7 +235,16 @@ export async function processMessage(params: {
         )
       : undefined;
   const historySnapshot = params.groupHistory ?? snapshot;
-  const historyLimit = params.groupHistoryLimit ?? 0;
+  const combinedHistoryEntries =
+    restoredGroupHistory && historySnapshot?.entries?.length
+      ? [...restoredGroupHistory, ...historySnapshot.entries]
+      : (restoredGroupHistory ?? historySnapshot?.entries ?? []);
+  const historyEntries =
+    restoredGroupHistory !== undefined
+      ? historyLimit > 0
+        ? combinedHistoryEntries.slice(-historyLimit)
+        : []
+      : combinedHistoryEntries;
   const historyVisibility = {
     mode: contextVisibilityMode,
     groupPolicy: inboundPolicy.groupPolicy,
@@ -222,7 +254,7 @@ export async function processMessage(params: {
   const visibleRows =
     conversationKind === "group"
       ? resolveVisibleWhatsAppGroupHistory({
-          history: historySnapshot?.entries ?? [],
+          history: historyEntries,
           ...historyVisibility,
         })
       : undefined;
@@ -371,8 +403,87 @@ export async function processMessage(params: {
   );
   const transport = buildWhatsAppInboundTransportContext(params.msg);
   const ingressLifecycle = resolveWhatsAppIngressLifecycle(params.msg);
-  const turnAdoptionLifecycle = ingressLifecycle
+  let turnDeferred = false;
+  let historyAdmitted = false;
+  let checkpointClosed = false;
+  let checkpointWritten = false;
+  let unregisterCheckpoint: (() => void) | undefined;
+  let carriedGroupHistory: GroupHistoryEntry[] = [];
+  const hasRestoredCheckpoints = Boolean(params.msg.admittedGroupHistoryCheckpoints?.length);
+  const closeCheckpointRegistration = () => {
+    checkpointClosed = true;
+    unregisterCheckpoint?.();
+    unregisterCheckpoint = undefined;
+  };
+  const checkpointId = randomUUID();
+  const checkpointGroupHistory = async () => {
+    const admittedGroupHistory = [...carriedGroupHistory, ...(visibleGroupHistory ?? [])];
+    if (admittedGroupHistory.length > 0) {
+      await ingressLifecycle?.updateMetadata?.({
+        admittedGroupHistory,
+        admittedGroupHistoryCheckpointId: checkpointId,
+      });
+      checkpointWritten = true;
+      if (!checkpointClosed && !unregisterCheckpoint && ingressLifecycle?.updateMetadata) {
+        unregisterCheckpoint = registerGroupHistoryCheckpoint(
+          params.groupHistories,
+          params.groupHistoryKey,
+          historyVisibility.authDir,
+          {
+            rows: () => [...carriedGroupHistory, ...(visibleGroupHistory ?? [])],
+            refresh: checkpointGroupHistory,
+          },
+          baseTurnAdoptionLifecycle?.abortSignal,
+        );
+      }
+    }
+  };
+  const baseTurnAdoptionLifecycle = ingressLifecycle
     ? bindIngressLifecycleToReplyOptions(ingressLifecycle).turnAdoptionLifecycle
+    : undefined;
+  const turnAdoptionLifecycle = baseTurnAdoptionLifecycle
+    ? {
+        ...baseTurnAdoptionLifecycle,
+        onAdopted: () => {
+          closeCheckpointRegistration();
+          return baseTurnAdoptionLifecycle.onAdopted();
+        },
+        onDeferred: () => {
+          turnDeferred = true;
+          return baseTurnAdoptionLifecycle.onDeferred();
+        },
+        ...(baseTurnAdoptionLifecycle.onAbandoned
+          ? {
+              onAbandoned: () => {
+                closeCheckpointRegistration();
+                return baseTurnAdoptionLifecycle.onAbandoned?.();
+              },
+            }
+          : {}),
+        ...(baseTurnAdoptionLifecycle.onDropped
+          ? {
+              onDropped: async (
+                reason: Parameters<NonNullable<typeof baseTurnAdoptionLifecycle.onDropped>>[0],
+              ) => {
+                closeCheckpointRegistration();
+                if (checkpointWritten || hasRestoredCheckpoints) {
+                  try {
+                    await ingressLifecycle?.updateMetadata?.(undefined);
+                  } catch (err) {
+                    params.replyLogger.warn(
+                      {
+                        error: formatError(err),
+                        sessionKey: params.route.sessionKey,
+                      },
+                      "failed clearing admitted group history metadata on dropped followup",
+                    );
+                  }
+                }
+                return await baseTurnAdoptionLifecycle.onDropped?.(reason);
+              },
+            }
+          : {}),
+      }
     : undefined;
   const hookConfig = params.cfg;
   const hookAccountId = params.route.accountId;
@@ -442,16 +553,17 @@ export async function processMessage(params: {
       onFinalize: (result) => {
         // The shared history option also clears during failure cleanup. WhatsApp keeps pending
         // context when dispatch fails so a later message can retry it.
-        if (
-          historySnapshot &&
+        historyAdmitted =
           result.dispatched &&
           turnAdmission.kind === "dispatch" &&
           !result.dispatchResult.commandReply &&
           !result.dispatchResult.queueCapRejected &&
           !result.dispatchResult.collaborativeSteeringRefused &&
-          !result.dispatchResult.beforeAgentRunBlocked
-        ) {
-          historySnapshot.markConsumed();
+          !result.dispatchResult.beforeAgentRunBlocked;
+        if (historyAdmitted) {
+          historySnapshot?.markConsumed();
+          restoredCheckpoint?.markConsumed();
+          params.onRestoredHistoryAdmitted?.();
         }
       },
       resolveTurn: () => {
@@ -512,10 +624,23 @@ export async function processMessage(params: {
                     ),
                     limit: historyLimit,
                     rowCount: visibleRows.length,
+                    entries: new WeakMap(
+                      (inbound.message.inboundHistory ?? []).map((entry, i) => [
+                        entry,
+                        visibleRows[i]!.entry,
+                      ]),
+                    ),
                     includesSender: isWhatsAppGroupHistorySenderVisible.bind(
                       null,
                       historyVisibility,
                     ),
+                    onCarried: (entries) => {
+                      carriedGroupHistory = entries as GroupHistoryEntry[];
+                      if (turnDeferred) {
+                        return checkpointGroupHistory();
+                      }
+                      return undefined;
+                    },
                   },
                 }
               : {}),
@@ -526,6 +651,9 @@ export async function processMessage(params: {
   });
   if (!turnResult.dispatched) {
     return false;
+  }
+  if (turnDeferred && historyAdmitted) {
+    await checkpointGroupHistory();
   }
   if (turnResult.admission.kind === "dispatch" && conversationKind === "direct") {
     params.onDirectDispatch?.();

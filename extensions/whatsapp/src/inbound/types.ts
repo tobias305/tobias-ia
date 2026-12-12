@@ -5,6 +5,7 @@ import type {
   NormalizedLocation,
 } from "openclaw/plugin-sdk/channel-inbound";
 import type { PollInput } from "openclaw/plugin-sdk/poll-runtime";
+import type { HistoryMediaEntry } from "openclaw/plugin-sdk/reply-history";
 import type { WhatsAppIdentity, WhatsAppReplyContext, WhatsAppSelfIdentity } from "../identity.js";
 import type { WhatsAppQuotedMessageKey } from "../quoted-message.js";
 import type { WhatsAppInboundAdmission } from "./admission.js";
@@ -55,6 +56,19 @@ export type WhatsAppStructuredContactContext = {
 };
 
 export type WhatsAppGroupText = { id?: string; timestamp?: number; body: string };
+
+export type WhatsAppGroupHistoryEntry = WhatsAppGroupText & {
+  sender: string;
+  batchedMessages?: WhatsAppGroupText[];
+  senderJid?: string;
+  senderE164?: string;
+  media?: HistoryMediaEntry[];
+};
+
+export type WhatsAppAdmittedGroupHistoryCheckpoint = {
+  id?: string;
+  entries: WhatsAppGroupHistoryEntry[];
+};
 
 export type WebInboundCallbackMessage = {
   admission: WhatsAppInboundAdmission;
@@ -128,6 +142,7 @@ export type WebInboundCallbackMessage = {
     wasMentioned: boolean;
     requireMention: boolean;
   };
+  admittedGroupHistoryCheckpoints?: WhatsAppAdmittedGroupHistoryCheckpoint[];
 };
 
 export type WebInboundMessage = WebInboundCallbackMessage;

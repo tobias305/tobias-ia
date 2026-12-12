@@ -55,6 +55,7 @@ import { noteGroupMember } from "./group-members.js";
 import { warnWhatsAppGroupNotRegistered } from "./group-registry-warning.js";
 import {
   editGroupHistory,
+  reserveGroupHistoryCheckpoints,
   snapshotGroupHistory,
   type GroupHistoryEntry,
 } from "./inbound-context.js";
@@ -137,6 +138,8 @@ export function createWebOnMessageHandler(params: {
     groupHistoryKey: string,
     opts?: {
       groupHistory?: ReturnType<typeof snapshotGroupHistory> | null;
+      restoredGroupHistory?: GroupHistoryEntry[];
+      onRestoredHistoryAdmitted?: () => void;
       preflightAudioTranscript?: string | null;
       ackAlreadySent?: boolean;
       ackReaction?: AckReactionHandle | null;
@@ -261,6 +264,7 @@ export function createWebOnMessageHandler(params: {
       if (!edit) {
         return;
       }
+      await edit.refreshed;
       cacheInboundMessageEdit(admission.accountId, msg.platform.chatJid, editId, {
         body: msg.payload.body,
         participant: msg.platform.senderJid,
@@ -609,6 +613,17 @@ export function createWebOnMessageHandler(params: {
         `Broadcasting message to ${broadcastGroup.agents.length} agents (${broadcastGroup.strategy})`,
       );
       const isGroupConversation = admission.conversation.kind === "group";
+      using restoredCheckpoint =
+        isGroupConversation && !editHistory && msg.admittedGroupHistoryCheckpoints?.length
+          ? reserveGroupHistoryCheckpoints(
+              params.groupHistories,
+              groupHistoryKey,
+              account.authDir,
+              msg.admittedGroupHistoryCheckpoints,
+              admission.ingress.admission === "dispatch",
+            )
+          : undefined;
+      const hasRestoredGroupHistory = Boolean(restoredCheckpoint?.entries?.length);
       using snapshot = isGroupConversation && !editHistory ? snapshotHistory() : undefined;
 
       await runGroupThread({
@@ -651,7 +666,18 @@ export function createWebOnMessageHandler(params: {
             : baseAgentRoute;
 
           return processForRoute(cfg, msg, agentRoute, groupHistoryKey, {
-            groupHistory: turn.round === 1 ? (editHistory ?? snapshot ?? null) : null,
+            groupHistory:
+              turn.round === 1
+                ? (editHistory ?? snapshot ?? (hasRestoredGroupHistory ? undefined : null))
+                : null,
+            ...(turn.round === 1 && restoredCheckpoint?.entries
+              ? {
+                  restoredGroupHistory: restoredCheckpoint.entries,
+                  onRestoredHistoryAdmitted: () => {
+                    restoredCheckpoint.markConsumed();
+                  },
+                }
+              : {}),
             ...(preflightAudioTranscript !== undefined ? { preflightAudioTranscript } : {}),
             ...(broadcastAckAlreadySent || turn.round > 1 ? { ackAlreadySent: true } : {}),
             ...(ackReaction && conversationKind !== "group" && turn.round === 1

@@ -3,7 +3,7 @@ import {
   formatMediaPlaceholderText,
   resolveInboundSupplementalSenderAllowed,
 } from "openclaw/plugin-sdk/channel-inbound";
-import type { HistoryEntry, HistoryMediaEntry } from "openclaw/plugin-sdk/reply-history";
+import type { HistoryEntry } from "openclaw/plugin-sdk/reply-history";
 import { shouldIncludeSupplementalContext } from "openclaw/plugin-sdk/security-runtime";
 import { normalizeE164 } from "openclaw/plugin-sdk/text-utility-runtime";
 import {
@@ -12,24 +12,176 @@ import {
   identitiesOverlap,
   type WhatsAppReplyContext,
 } from "../../identity.js";
-import type { AdmittedWebInboundMessage, WhatsAppGroupText } from "../../inbound/types.js";
+import type {
+  AdmittedWebInboundMessage,
+  WhatsAppAdmittedGroupHistoryCheckpoint,
+  WhatsAppGroupHistoryEntry,
+} from "../../inbound/types.js";
 
-export type GroupHistoryEntry = WhatsAppGroupText & {
-  sender: string;
-  batchedMessages?: WhatsAppGroupText[];
-  senderJid?: string;
-  senderE164?: string;
-  media?: HistoryMediaEntry[];
-};
+export type GroupHistoryEntry = WhatsAppGroupHistoryEntry;
 
 const inFlightHistory = new WeakSet<GroupHistoryEntry>();
 type PendingWindow = () => readonly HistoryEntry[];
+type GroupHistoryCheckpoint = {
+  rows: () => readonly GroupHistoryEntry[];
+  refresh: () => void | Promise<void>;
+};
 type GroupHistoryOwner = {
   id: symbol;
   sources: WeakMap<HistoryEntry, GroupHistoryEntry>;
   windows: Map<string, Set<PendingWindow>>;
+  checkpoints: Map<string, Set<GroupHistoryCheckpoint>>;
+  consumedCheckpoints: Map<string, Set<string>>;
+  inFlightCheckpoints: Map<string, Set<string>>;
 };
 const historyOwners = new WeakMap<Map<string, GroupHistoryEntry[]>, GroupHistoryOwner>();
+
+function ensureGroupHistoryOwner(histories: Map<string, GroupHistoryEntry[]>): GroupHistoryOwner {
+  let owner = historyOwners.get(histories);
+  if (!owner) {
+    owner = {
+      id: Symbol("whatsapp-group-history"),
+      sources: new WeakMap(),
+      windows: new Map(),
+      checkpoints: new Map(),
+      consumedCheckpoints: new Map(),
+      inFlightCheckpoints: new Map(),
+    };
+    historyOwners.set(histories, owner);
+  }
+  return owner;
+}
+
+export function reserveGroupHistoryCheckpoints(
+  histories: Map<string, GroupHistoryEntry[]>,
+  key: string,
+  authDir: string | undefined,
+  checkpoints: readonly WhatsAppAdmittedGroupHistoryCheckpoint[] | undefined,
+  reserve: boolean,
+): {
+  entries: GroupHistoryEntry[] | undefined;
+  markConsumed: () => void;
+  [Symbol.dispose]: () => void;
+} {
+  if (!checkpoints?.length) {
+    return {
+      entries: undefined,
+      markConsumed: () => {},
+      [Symbol.dispose]: () => {},
+    };
+  }
+  const scope = JSON.stringify([key, authDir]);
+  const owner = ensureGroupHistoryOwner(histories);
+  const consumed = owner.consumedCheckpoints.get(scope);
+  const inFlight = owner.inFlightCheckpoints.get(scope);
+  const active = checkpoints.filter(
+    (checkpoint) =>
+      checkpoint.entries.length > 0 &&
+      (!checkpoint.id || (!consumed?.has(checkpoint.id) && !inFlight?.has(checkpoint.id))),
+  );
+  if (!active.length) {
+    return {
+      entries: undefined,
+      markConsumed: () => {},
+      [Symbol.dispose]: () => {},
+    };
+  }
+  const reservedIds = reserve
+    ? active.map((checkpoint) => checkpoint.id).filter((id): id is string => Boolean(id))
+    : [];
+  if (reservedIds.length > 0) {
+    let activeInFlight = inFlight;
+    if (!activeInFlight) {
+      activeInFlight = new Set<string>();
+      owner.inFlightCheckpoints.set(scope, activeInFlight);
+    }
+    for (const id of reservedIds) {
+      activeInFlight.add(id);
+    }
+  }
+  const entries = [
+    ...new Map(
+      active
+        .flatMap((checkpoint) => checkpoint.entries)
+        .map((row, index) => [row.id ?? index, row]),
+    ).values(),
+  ];
+  let settled = false;
+  const releaseInFlight = () => {
+    if (!reservedIds.length) {
+      return;
+    }
+    const activeInFlight = owner.inFlightCheckpoints.get(scope);
+    if (!activeInFlight) {
+      return;
+    }
+    for (const id of reservedIds) {
+      activeInFlight.delete(id);
+    }
+    if (!activeInFlight.size) {
+      owner.inFlightCheckpoints.delete(scope);
+    }
+  };
+  return {
+    entries,
+    markConsumed: () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      releaseInFlight();
+      if (!reservedIds.length) {
+        return;
+      }
+      let scopeConsumed = owner.consumedCheckpoints.get(scope);
+      if (!scopeConsumed) {
+        scopeConsumed = new Set<string>();
+        owner.consumedCheckpoints.set(scope, scopeConsumed);
+      }
+      for (const id of reservedIds) {
+        scopeConsumed.add(id);
+        if (scopeConsumed.size > 256) {
+          const oldest = scopeConsumed.values().next().value;
+          if (oldest !== undefined) {
+            scopeConsumed.delete(oldest);
+          }
+        }
+      }
+    },
+    [Symbol.dispose]: () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      releaseInFlight();
+    },
+  };
+}
+
+export function registerGroupHistoryCheckpoint(
+  histories: Map<string, GroupHistoryEntry[]>,
+  key: string,
+  authDir: string | undefined,
+  checkpoint: GroupHistoryCheckpoint,
+  until?: AbortSignal,
+): () => void {
+  if (until?.aborted) {
+    return () => {};
+  }
+  const scope = JSON.stringify([key, authDir]);
+  const { checkpoints } = ensureGroupHistoryOwner(histories);
+  const active = checkpoints.get(scope) ?? new Set<GroupHistoryCheckpoint>();
+  checkpoints.set(scope, active);
+  active.add(checkpoint);
+  const unregister = () => {
+    active.delete(checkpoint);
+    if (!active.size) {
+      checkpoints.delete(scope);
+    }
+  };
+  until?.addEventListener("abort", unregister, { once: true });
+  return unregister;
+}
 
 export function groupHistoryScope(
   histories: Map<string, GroupHistoryEntry[]>,
@@ -39,12 +191,7 @@ export function groupHistoryScope(
   visible: ReturnType<typeof resolveVisibleWhatsAppGroupHistory>,
 ) {
   const scope = JSON.stringify([key, authDir]);
-  let owner = historyOwners.get(histories);
-  if (!owner) {
-    owner = { id: Symbol("whatsapp-group-history"), sources: new WeakMap(), windows: new Map() };
-    historyOwners.set(histories, owner);
-  }
-  const { id, sources, windows } = owner;
+  const { id, sources, windows } = ensureGroupHistoryOwner(histories);
   const senders = new WeakMap(
     entries.map((entry, i) => {
       sources.set(entry, visible[i]!.entry);
@@ -98,8 +245,9 @@ export function editGroupHistory(
   body: string,
 ) {
   const rows = new Set(histories.get(key)?.filter((row) => !inFlightHistory.has(row)));
+  const scope = JSON.stringify([key, authDir]);
   const owner = historyOwners.get(histories);
-  for (const pending of owner?.windows.get(JSON.stringify([key, authDir])) ?? []) {
+  for (const pending of owner?.windows.get(scope) ?? []) {
     for (const entry of pending()) {
       const row = owner?.sources.get(entry);
       if (row) {
@@ -107,14 +255,37 @@ export function editGroupHistory(
       }
     }
   }
+  const activeCheckpoints = owner?.checkpoints.get(scope);
+  for (const checkpoint of activeCheckpoints ?? []) {
+    for (const row of checkpoint.rows()) {
+      rows.add(row);
+    }
+  }
   let edited: { row: GroupHistoryEntry; messageId: string } | undefined;
+  const editedRows = new Set<GroupHistoryEntry>();
   for (const row of rows) {
     if (matchesGroupHistoryEdit(row, messageId, sender, authDir)) {
       editGroupHistoryEntry(row, messageId, body);
+      editedRows.add(row);
       edited ??= { row, messageId };
     }
   }
-  return edited;
+  if (!edited) {
+    return undefined;
+  }
+  const refreshes: Promise<unknown>[] = [];
+  for (const checkpoint of activeCheckpoints ?? []) {
+    if (checkpoint.rows().some((row) => editedRows.has(row))) {
+      const result = checkpoint.refresh();
+      if (result) {
+        refreshes.push(result);
+      }
+    }
+  }
+  return {
+    ...edited,
+    refreshed: refreshes.length > 0 ? Promise.allSettled(refreshes) : undefined,
+  };
 }
 
 function editGroupHistoryEntry(entry: GroupHistoryEntry, messageId: string, body: string): void {
