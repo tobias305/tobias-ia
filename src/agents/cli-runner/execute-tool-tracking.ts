@@ -30,6 +30,7 @@ import type { McpConnectAction } from "../mcp-connect-action.js";
 import { isOptionalTopLevelSettleWake } from "../reply-completion.js";
 import { stripOpenClawMcpToolPrefix } from "../tool-display-call.js";
 import { closeCliLiveSession } from "./cli-live-session-registry.js";
+import { isSuccessfulCliSchedulerAdd } from "./cli-scheduler-add-evidence.js";
 import { captureCliMcpStartup } from "./completion-mcp-startup.js";
 import {
   attachCliMessagingDeliveryEvidence,
@@ -115,6 +116,7 @@ export function createCliToolTracking(context: PreparedCliRunContext) {
   let toolTrustedLocalMedia = false;
   const acceptedSessionSpawns: AcceptedSessionSpawn[] = [];
   let latestMcpConnectAction: McpConnectAction | undefined;
+  let successfulCronAdds = 0; // #193958: successful scheduler adds this turn, for the reminder guard
   const markCliLoopbackCallsAmbiguous = (
     calls: CliLoopbackCall[],
     activeEntries = Array.from(activeCliTools.entries()).filter(
@@ -432,6 +434,7 @@ export function createCliToolTracking(context: PreparedCliRunContext) {
           acceptedSessionSpawns.push(acceptedSessionSpawn);
           bindStartup?.(acceptedSessionSpawn);
         }
+        successfulCronAdds += isSuccessfulCliSchedulerAdd(call) ? 1 : 0;
         const candidate = candidates.length === 1 ? candidates[0] : undefined;
         const isLatestToolResult = observeToolResult(candidate, candidate?.boundToolCallId);
         yieldTurnEnd.observe(toolName, call);
@@ -710,6 +713,7 @@ export function createCliToolTracking(context: PreparedCliRunContext) {
           ? { acceptedSessionSpawns: current.acceptedSessionSpawns.slice() }
           : {}),
         ...(latestMcpConnectAction ? { latestMcpConnectAction } : {}),
+        ...(successfulCronAdds > 0 ? { successfulCronAdds } : {}),
       };
     },
     attachDeliveryEvidence(error: unknown) {
