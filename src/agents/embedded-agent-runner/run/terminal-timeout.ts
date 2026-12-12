@@ -54,7 +54,7 @@ export function resolveEmbeddedRunTerminalTimeout(input: {
     }) &&
     !hasRunContinuationEvidence(input.attempt);
   if (
-    (!input.terminalPrepared.timedOutDuringPrompt && !unfinishedWorkTimeout) ||
+    (!timeoutFinal && !input.terminalPrepared.timedOutDuringPrompt && !unfinishedWorkTimeout) ||
     (!unfinishedWorkTimeout &&
       !timeoutFinal &&
       (input.terminalPrepared.hasSuccessfulFinalAssistantAfterPromptTimeout ||
@@ -94,8 +94,7 @@ export function resolveEmbeddedRunTerminalTimeout(input: {
     input.attempt.promptTimeoutOutcome?.providerStarted ??
     input.terminalState.outcome.providerStarted;
   const timeoutAttribution = {
-    ...(unfinishedWorkTimeout && timedOutDuringCompaction ? { stopReason: "timeout" } : {}),
-    ...(timeoutPhase ? { timeoutPhase } : {}),
+    ...(timeoutPhase ? { timeoutPhase } : { stopReason: "timeout" }),
     ...(typeof providerStarted === "boolean" ? { providerStarted } : {}),
   };
   input.setTerminalLifecycleMeta({ replayInvalid, livenessState, ...timeoutAttribution });
