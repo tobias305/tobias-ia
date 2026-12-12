@@ -381,7 +381,11 @@ it("publishes a daily fact with its own checkpoint and refuses a bare or mismatc
   });
   Object.assign(f.tool.tool, {
     workspaceDir: workspace,
-    toolBindings: { knowledge_scribe: { kind: "memory", sources: ["daily-notes"] } },
+    toolBindings: {
+      knowledge_scribe: { kind: "memory", sources: ["daily-notes"] },
+      knowledge_memory_import_progress: ({ listedSource }: { listedSource?: string }) =>
+        listedSource === file.path ? { sha256: file.sha256 } : undefined,
+    },
   });
   const check = { operation: "check" } as const;
   expect(Check(contract.operations.memory_import_progress.input, check)).toBe(true);
