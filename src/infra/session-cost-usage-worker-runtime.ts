@@ -60,7 +60,14 @@ import { readDatabasePathIdentity } from "./sqlite-worker-identity.js";
 const USAGE_COST_WORKER_TIMEOUT_MS = 5 * 60_000;
 const logger = createSubsystemLogger("usage-cost-cache");
 
+export class MissingUsageTranscriptsError extends WorkerTaskError {
+  constructor(readonly sessionFiles: string[]) {
+    super("Chat history for the requested usage is unavailable", "unavailable");
+  }
+}
+
 export type PreparedUsageCostWorker = {
+  reportSignal?: AbortSignal;
   location: UsageCostWorkerLocation;
   config?: OpenClawConfig;
   agentDir: string;
@@ -72,6 +79,7 @@ export type PreparedUsageCostWorker = {
 };
 
 export function prepareUsageCostWorker(params: {
+  reportSignal?: AbortSignal;
   agentId: string;
   config?: OpenClawConfig;
   agentDir?: string;
@@ -82,7 +90,12 @@ export function prepareUsageCostWorker(params: {
   env?: NodeJS.ProcessEnv;
   sessionActor?: SessionActorStorageBinding;
 }): PreparedUsageCostWorker {
-  const signal = getAsyncWorkSignal();
+  const owner = getAsyncWorkSignal();
+  const reportSignal =
+    params.reportSignal && owner
+      ? AbortSignal.any([owner, params.reportSignal])
+      : params.reportSignal;
+  const signal = reportSignal ?? owner;
   const authority = { assertCurrent: () => signal?.throwIfAborted(), authorize() {} };
   let memory: ReturnType<typeof captureSessionActorStorageOwner>;
   for (const scope of [
@@ -114,6 +127,7 @@ export function prepareUsageCostWorker(params: {
       archiveStorePaths: [],
       sessionActor: memory.binding,
       memory,
+      reportSignal,
     };
   }
   const agentId = normalizeAgentId(params.agentId);
@@ -185,6 +199,7 @@ export function prepareUsageCostWorker(params: {
     databases: [...databases.values()],
     stores: [...stores.values()],
     archiveStorePaths,
+    reportSignal,
   };
 }
 
@@ -269,7 +284,7 @@ async function runPreparedUsageCostWorker(
 ): Promise<UsageCostWorkerResult | { kind: "busy" }> {
   const { location, archiveStorePaths, stores } = prepared;
   const capturedOperation = structuredClone(operation);
-  const signal = getAsyncWorkSignal();
+  const signal = prepared.reportSignal ?? getAsyncWorkSignal();
   return withSessionCostUsageWorkerDatabases(prepared.databases, async (scope) => {
     const assertCurrent = () => {
       scope.assertCurrent();
@@ -463,6 +478,9 @@ async function runPreparedUsageCostWorker(
         },
       );
       assertCurrent();
+      if (result.kind === "missing-transcripts") {
+        throw new MissingUsageTranscriptsError(result.sessionFiles);
+      }
       return result;
     } catch (error) {
       let failure = restoreWorkerFailure(error, hostErrors);
